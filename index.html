@@ -234,13 +234,11 @@
   let showStreamlines = false;
   let simTime = 0;
 
-  // FPS
   let fps = 0;
   let fpsFrames = 0;
   let fpsLastTime = performance.now();
   const fpsValLabel = document.getElementById('fpsVal');
 
-  // Double-tap / double-click detection
   let lastTapTime = 0;
   let lastTapId = null;
   const DOUBLE_TAP_DELAY = 320;
@@ -257,10 +255,10 @@
   };
 
   /* =====================================================================
-     STAGGERED MAC GRID FLUID SOLVER
+     SYMMETRIC STAGGERED MAC GRID FLUID SOLVER (RED-BLACK SOR)
      - u[IX(i,j)]: horizontal velocity on LEFT face of cell (i,j) -> (i, j+0.5)
      - v[IX(i,j)]: vertical velocity on TOP face of cell (i,j)    -> (i+0.5, j)
-     - dens[IX(i,j)]: smoke density at center of cell (i,j)       -> (i+0.5, j+0.5)
+     - dens[IX(i,j)]: smoke density at cell center                -> (i+0.5, j+0.5)
      - s[IX(i,j)]: 1 = fluid cell, 0 = solid obstacle cell
      ===================================================================== */
   let N = SIM_N, M = SIM_M;
@@ -308,7 +306,6 @@
     }
   }
 
-  // Exact point-in-shape test in normalized [0..1] stage coordinates
   function isPointInWallShape(o, aabb, nx, ny) {
     if (nx < aabb.x || nx > aabb.x + aabb.w || ny < aabb.y || ny > aabb.y + aabb.h) {
       return false;
@@ -326,19 +323,15 @@
 
     if (shape === 'triangle') {
       const angle = ((o.angle || 0) % 360 + 360) % 360;
-      const lx = (nx - aabb.x) / Math.max(1e-5, aabb.w); // 0..1 left to right
-      const ly = (ny - aabb.y) / Math.max(1e-5, aabb.h); // 0..1 top to bottom
+      const lx = (nx - aabb.x) / Math.max(1e-5, aabb.w);
+      const ly = (ny - aabb.y) / Math.max(1e-5, aabb.h);
       if (angle === 0) {
-        // Apex at top center (0.5, 0)
         return Math.abs(lx - 0.5) <= 0.5 * ly;
       } else if (angle === 90) {
-        // Apex at right center (1, 0.5)
         return Math.abs(ly - 0.5) <= 0.5 * (1 - lx);
       } else if (angle === 180) {
-        // Apex at bottom center (0.5, 1)
         return Math.abs(lx - 0.5) <= 0.5 * (1 - ly);
       } else {
-        // 270: Apex at left center (0, 0.5)
         return Math.abs(ly - 0.5) <= 0.5 * lx;
       }
     }
@@ -351,7 +344,6 @@
     return nx >= aabb.x && nx <= aabb.x + aabb.w && ny >= aabb.y && ny <= aabb.y + aabb.h;
   }
 
-  // Rasterize all walls onto s[] using exact cell centers ((i-0.5)/N, (j-0.5)/M)
   function rasterizeObstacles() {
     s.fill(1);
     for (const o of objects) {
@@ -375,84 +367,98 @@
     enforceSolidBoundaries();
   }
 
-  // Zero normal velocities on every face adjacent to a solid cell, plus open outer edges
   function enforceSolidBoundaries() {
     for (let j = 1; j <= M; j++) {
+      const row = j * stride;
       for (let i = 1; i <= N + 1; i++) {
-        if (s[IX(i, j)] === 0 || s[IX(i - 1, j)] === 0) {
-          u[IX(i, j)] = 0;
-        }
+        const idx = row + i;
+        if (s[idx] === 0 || s[idx - 1] === 0) u[idx] = 0;
       }
     }
     for (let j = 1; j <= M + 1; j++) {
+      const row = j * stride;
       for (let i = 1; i <= N; i++) {
-        if (s[IX(i, j)] === 0 || s[IX(i, j - 1)] === 0) {
-          v[IX(i, j)] = 0;
-        }
+        const idx = row + i;
+        if (s[idx] === 0 || s[idx - stride] === 0) v[idx] = 0;
       }
     }
     for (let j = 1; j <= M; j++) {
+      const row = j * stride;
       for (let i = 1; i <= N; i++) {
-        if (s[IX(i, j)] === 0) dens[IX(i, j)] = 0;
+        if (s[row + i] === 0) dens[row + i] = 0;
       }
     }
   }
 
-  function applyOpenTunnelBoundaries() {
-    // Zero-gradient outflow on outer tunnel walls so wind travels freely across screen
-    for (let i = 1; i <= N; i++) {
+  // Strictly symmetric ghost-cell padding: NEVER overwrites active domain faces
+  // (u[1..N+1, 1..M] and v[1..N, 1..M+1] remain untouched)
+  function fillGhostCells() {
+    // Top & bottom exterior ghost rows for u and dens
+    for (let i = 1; i <= N + 1; i++) {
       u[IX(i, 0)] = u[IX(i, 1)];
       u[IX(i, M + 1)] = u[IX(i, M)];
-      v[IX(i, 0)] = v[IX(i, 1)];
-      v[IX(i, M + 1)] = v[IX(i, M)];
+    }
+    for (let i = 0; i <= N + 1; i++) {
       dens[IX(i, 0)] = 0;
       dens[IX(i, M + 1)] = 0;
     }
-    for (let j = 1; j <= M; j++) {
-      u[IX(0, j)] = u[IX(1, j)];
-      u[IX(N + 1, j)] = u[IX(N, j)];
+
+    // Left & right exterior ghost columns for v and dens
+    for (let j = 1; j <= M + 1; j++) {
       v[IX(0, j)] = v[IX(1, j)];
       v[IX(N + 1, j)] = v[IX(N, j)];
+    }
+    for (let j = 0; j <= M + 1; j++) {
+      u[IX(0, j)] = u[IX(1, j)];
       dens[IX(0, j)] = 0;
       dens[IX(N + 1, j)] = 0;
     }
+
+    // Top exterior ghost row for v
+    for (let i = 0; i <= N + 1; i++) {
+      v[IX(i, 0)] = v[IX(i, 1)];
+    }
   }
 
-  // Exact incompressible projection with SOR over-relaxation and watertight solid boundaries
+  // Alternating Red-Black SOR projection: 100% symmetric in X and Y (zero downward drift)
   function project(iters) {
-    const overRelaxation = 1.85;
+    const omega = 1.80;
     for (let iter = 0; iter < iters; iter++) {
-      for (let j = 1; j <= M; j++) {
-        const row = j * stride;
-        for (let i = 1; i <= N; i++) {
-          const idx = row + i;
-          if (s[idx] === 0) continue;
+      const firstColor = iter & 1;
+      for (let pass = 0; pass < 2; pass++) {
+        const color = firstColor ^ pass;
+        for (let j = 1; j <= M; j++) {
+          const row = j * stride;
+          const startI = 1 + ((j + color) & 1);
+          for (let i = startI; i <= N; i += 2) {
+            const idx = row + i;
+            if (s[idx] === 0) continue;
 
-          const sx0 = s[idx - 1];
-          const sx1 = s[idx + 1];
-          const sy0 = s[idx - stride];
-          const sy1 = s[idx + stride];
-          const sumS = sx0 + sx1 + sy0 + sy1;
-          if (sumS === 0) continue;
+            const sx0 = s[idx - 1];
+            const sx1 = s[idx + 1];
+            const sy0 = s[idx - stride];
+            const sy1 = s[idx + stride];
+            const sumS = sx0 + sx1 + sy0 + sy1;
+            if (sumS === 0) continue;
 
-          const div = u[idx + 1] - u[idx] + v[idx + stride] - v[idx];
-          const p = (-div / sumS) * overRelaxation;
+            const div = u[idx + 1] - u[idx] + v[idx + stride] - v[idx];
+            const p = (-div / sumS) * omega;
 
-          u[idx]          -= sx0 * p;
-          u[idx + 1]      += sx1 * p;
-          v[idx]          -= sy0 * p;
-          v[idx + stride] += sy1 * p;
+            u[idx]          -= sx0 * p;
+            u[idx + 1]      += sx1 * p;
+            v[idx]          -= sy0 * p;
+            v[idx + stride] += sy1 * p;
+          }
         }
       }
     }
-    applyOpenTunnelBoundaries();
     enforceSolidBoundaries();
+    fillGhostCells();
   }
 
-  // Bilinear sample helper for staggered fields
   function sampleField(field, x, y, dx, dy) {
-    const fx = clamp(x - dx, 0, N + 0.999);
-    const fy = clamp(y - dy, 0, M + 0.999);
+    const fx = clamp(x - dx, 0, N + 0.9999);
+    const fy = clamp(y - dy, 0, M + 0.9999);
     const i0 = Math.floor(fx);
     const j0 = Math.floor(fy);
     const tx = fx - i0;
@@ -466,10 +472,9 @@
            tx * ty * field[idx + stride + 1];
   }
 
-  // Solid-aware bilinear sample for density so walls never eat smoke along surfaces
   function sampleDensityFluidOnly(field, x, y) {
-    const fx = clamp(x - 0.5, 0, N + 0.999);
-    const fy = clamp(y - 0.5, 0, M + 0.999);
+    const fx = clamp(x - 0.5, 0, N + 0.9999);
+    const fy = clamp(y - 0.5, 0, M + 0.9999);
     const i0 = Math.floor(fx);
     const j0 = Math.floor(fy);
     const tx = fx - i0;
@@ -492,7 +497,6 @@
     return (w00 * field[idx00] + w10 * field[idx10] + w01 * field[idx01] + w11 * field[idx11]) / wSum;
   }
 
-  // Substepped backtrace that stops right before entering any solid cell (zero tunneling!)
   function traceBackSafe(x0, y0, dx, dy) {
     const dist = Math.max(Math.abs(dx), Math.abs(dy));
     const steps = dist <= 0.75 ? 1 : Math.min(10, Math.ceil(dist * 1.5));
@@ -500,8 +504,8 @@
     const stepY = dy / steps;
     let cx = x0, cy = y0;
     for (let k = 0; k < steps; k++) {
-      const nx = clamp(cx - stepX, 0.5, N + 1.49);
-      const ny = clamp(cy - stepY, 0.5, M + 1.49);
+      const nx = clamp(cx - stepX, 0.5, N + 1.5);
+      const ny = clamp(cy - stepY, 0.5, M + 1.5);
       const ci = clampi(Math.floor(nx), 0, N + 1);
       const cj = clampi(Math.floor(ny), 0, M + 1);
       if (s[IX(ci, cj)] === 0) break;
@@ -512,6 +516,7 @@
   }
 
   function advectVelocity(dt) {
+    fillGhostCells();
     u0.set(u);
     v0.set(v);
 
@@ -541,9 +546,11 @@
       }
     }
     enforceSolidBoundaries();
+    fillGhostCells();
   }
 
   function advectDensity(dt) {
+    fillGhostCells();
     dens0.set(dens);
     for (let j = 1; j <= M; j++) {
       const row = j * stride;
@@ -558,23 +565,25 @@
     }
   }
 
-  // Zero-flux diffusion (respects solid obstacles)
   function diffuseScalar(field, field0, rate, dt, iters) {
     if (rate <= 0) return;
     const a = dt * rate * 140;
     field0.set(field);
     for (let k = 0; k < iters; k++) {
-      for (let j = 1; j <= M; j++) {
-        const row = j * stride;
-        for (let i = 1; i <= N; i++) {
-          const idx = row + i;
-          if (s[idx] === 0) { field[idx] = 0; continue; }
-          const sx0 = s[idx - 1], sx1 = s[idx + 1];
-          const sy0 = s[idx - stride], sy1 = s[idx + stride];
-          const sumS = sx0 + sx1 + sy0 + sy1;
-          const nbr = sx0 * field[idx - 1] + sx1 * field[idx + 1] +
-                      sy0 * field[idx - stride] + sy1 * field[idx + stride];
-          field[idx] = (field0[idx] + a * nbr) / (1 + a * sumS);
+      for (let pass = 0; pass < 2; pass++) {
+        for (let j = 1; j <= M; j++) {
+          const row = j * stride;
+          const startI = 1 + ((j + pass) & 1);
+          for (let i = startI; i <= N; i += 2) {
+            const idx = row + i;
+            if (s[idx] === 0) { field[idx] = 0; continue; }
+            const sx0 = s[idx - 1], sx1 = s[idx + 1];
+            const sy0 = s[idx - stride], sy1 = s[idx + stride];
+            const sumS = sx0 + sx1 + sy0 + sy1;
+            const nbr = sx0 * field[idx - 1] + sx1 * field[idx + 1] +
+                        sy0 * field[idx - stride] + sy1 * field[idx + stride];
+            field[idx] = (field0[idx] + a * nbr) / (1 + a * sumS);
+          }
         }
       }
     }
@@ -583,6 +592,7 @@
   function diffuseVelocity(rate, dt) {
     if (rate <= 0) return;
     const alpha = clamp(dt * rate * 80, 0, 0.24);
+    fillGhostCells();
     u0.set(u);
     v0.set(v);
     for (let j = 1; j <= M; j++) {
@@ -600,9 +610,8 @@
     enforceSolidBoundaries();
   }
 
-  // Vorticity confinement for crisp swirling wakes behind circles, triangles & walls
   function vorticityConfinement(dt) {
-    const eps = 2.6;
+    const eps = 1.4;
     for (let j = 1; j <= M; j++) {
       const row = j * stride;
       for (let i = 1; i <= N; i++) {
@@ -619,7 +628,6 @@
       const row = j * stride;
       for (let i = 2; i < N; i++) {
         const idx = row + i;
-        // Only apply away from immediate solid faces to preserve watertight boundaries
         if (s[idx] === 0 || s[idx - 1] === 0 || s[idx + 1] === 0 || s[idx - stride] === 0 || s[idx + stride] === 0) continue;
         let nx = (Math.abs(curlField[idx + 1]) - Math.abs(curlField[idx - 1])) * 0.5;
         let ny = (Math.abs(curlField[idx + stride]) - Math.abs(curlField[idx - stride])) * 0.5;
@@ -637,9 +645,9 @@
     }
   }
 
-  // Strong, focused directional blower jet + wind-tunnel smoke rake bands
-  function injectBlowers(dt) {
-    const jetSpeed = params.force * 28.0; // cells/sec: fast & punchy across full tunnel
+  // Straight, symmetric, high-momentum directional blower jet
+  function injectBlowers() {
+    const jetSpeed = params.force * 28.0;
     for (const o of objects) {
       if (o.type !== 'blower') continue;
       const aabb = getWorldAABB(o);
@@ -651,47 +659,69 @@
       if (angle === 180) dirX = -1;
       if (angle === 270) dirY = -1;
 
-      const x0 = clampi(Math.floor(aabb.x * N) + 1, 1, N);
-      const x1 = clampi(Math.ceil((aabb.x + aabb.w) * N), 1, N);
-      const y0 = clampi(Math.floor(aabb.y * M) + 1, 1, M);
-      const y1 = clampi(Math.ceil((aabb.y + aabb.h) * M), 1, M);
+      const x0 = clampi(Math.ceil(aabb.x * N + 0.5), 1, N);
+      const x1 = clampi(Math.floor((aabb.x + aabb.w) * N + 0.5), 1, N);
+      const y0 = clampi(Math.ceil(aabb.y * M + 0.5), 1, M);
+      const y1 = clampi(Math.floor((aabb.y + aabb.h) * M + 0.5), 1, M);
+      if (x0 > x1 || y0 > y1) continue;
 
-      // Inject across the front half of the blower + 1 cell outlet for strong coherent jet
-      let ix0 = x0, ix1 = x1, iy0 = y0, iy1 = y1;
-      if (dirX === 1)  { ix0 = Math.max(1, Math.floor((x0 + x1) * 0.5)); ix1 = Math.min(N, x1 + 1); }
-      if (dirX === -1) { ix0 = Math.max(1, x0 - 1); ix1 = Math.min(N, Math.ceil((x0 + x1) * 0.5)); }
-      if (dirY === 1)  { iy0 = Math.max(1, Math.floor((y0 + y1) * 0.5)); iy1 = Math.min(M, y1 + 1); }
-      if (dirY === -1) { iy0 = Math.max(1, y0 - 1); iy1 = Math.min(M, Math.ceil((y0 + y1) * 0.5)); }
+      if (dirX !== 0) {
+        const ix0 = dirX === 1 ? Math.max(1, Math.floor((x0 + x1) * 0.5)) : Math.max(1, x0 - 1);
+        const ix1 = dirX === 1 ? Math.min(N, x1 + 1) : Math.min(N, Math.ceil((x0 + x1) * 0.5));
+        const spanLen = Math.max(1, y1 - y0);
 
-      const spanLen = Math.max(1, dirX !== 0 ? (iy1 - iy0) : (ix1 - ix0));
-
-      for (let j = iy0; j <= iy1; j++) {
-        for (let i = ix0; i <= ix1; i++) {
-          const idx = IX(i, j);
-          if (s[idx] === 0) continue;
-
-          // Subtle parabolic nozzle profile + tiny ripple so vortices shed naturally
-          const pos = dirX !== 0 ? (j - iy0) / spanLen : (i - ix0) / spanLen;
-          const profile = 0.82 + 0.24 * Math.sin(pos * Math.PI);
-          const flutter = 1.0 + 0.03 * Math.sin(simTime * 14 + pos * 12);
-          const target = jetSpeed * profile * flutter;
-
-          if (dirX !== 0) {
-            if (s[idx - 1] !== 0) u[idx] = u[idx] * 0.15 + dirX * target * 0.85;
-            if (s[idx + 1] !== 0) u[idx + 1] = u[idx + 1] * 0.15 + dirX * target * 0.85;
-            // Straighten cross-flow inside the nozzle
-            v[idx] *= 0.45;
-            v[idx + stride] *= 0.45;
-          } else {
-            if (s[idx - stride] !== 0) v[idx] = v[idx] * 0.15 + dirY * target * 0.85;
-            if (s[idx + stride] !== 0) v[idx + stride] = v[idx + stride] * 0.15 + dirY * target * 0.85;
-            u[idx] *= 0.45;
-            u[idx + 1] *= 0.45;
+        // Straighten transverse v cleanly across the entire nozzle
+        for (let j = y0; j <= y1 + 1; j++) {
+          for (let i = ix0; i <= ix1; i++) {
+            v[IX(i, j)] = 0;
           }
+        }
 
-          // Smoke-rake banding makes flow lines & deflection super clear
-          const stripe = 0.80 + 0.20 * Math.pow(Math.sin(pos * Math.PI * 5), 2);
-          dens[idx] = Math.max(dens[idx], stripe);
+        // Inject symmetric straight horizontal velocity
+        for (let j = y0; j <= y1; j++) {
+          const pos = (j - y0) / spanLen;
+          const profile = 0.85 + 0.20 * Math.sin(pos * Math.PI);
+          const target = dirX * jetSpeed * profile;
+          const stripe = 0.82 + 0.18 * Math.pow(Math.sin(pos * Math.PI * 5), 2);
+
+          for (let i = ix0; i <= ix1 + 1; i++) {
+            if (i <= N + 1 && s[IX(i, j)] !== 0 && s[IX(i - 1, j)] !== 0) {
+              u[IX(i, j)] = target;
+            }
+          }
+          for (let i = ix0; i <= ix1; i++) {
+            const idx = IX(i, j);
+            if (s[idx] !== 0) dens[idx] = Math.max(dens[idx], stripe);
+          }
+        }
+      } else {
+        const iy0 = dirY === 1 ? Math.max(1, Math.floor((y0 + y1) * 0.5)) : Math.max(1, y0 - 1);
+        const iy1 = dirY === 1 ? Math.min(M, y1 + 1) : Math.min(M, Math.ceil((y0 + y1) * 0.5));
+        const spanLen = Math.max(1, x1 - x0);
+
+        // Straighten transverse u cleanly across the entire nozzle
+        for (let j = iy0; j <= iy1; j++) {
+          for (let i = x0; i <= x1 + 1; i++) {
+            u[IX(i, j)] = 0;
+          }
+        }
+
+        // Inject symmetric straight vertical velocity
+        for (let i = x0; i <= x1; i++) {
+          const pos = (i - x0) / spanLen;
+          const profile = 0.85 + 0.20 * Math.sin(pos * Math.PI);
+          const target = dirY * jetSpeed * profile;
+          const stripe = 0.82 + 0.18 * Math.pow(Math.sin(pos * Math.PI * 5), 2);
+
+          for (let j = iy0; j <= iy1 + 1; j++) {
+            if (j <= M + 1 && s[IX(i, j)] !== 0 && s[IX(i, j - 1)] !== 0) {
+              v[IX(i, j)] = target;
+            }
+          }
+          for (let j = iy0; j <= iy1; j++) {
+            const idx = IX(i, j);
+            if (s[idx] !== 0) dens[idx] = Math.max(dens[idx], stripe);
+          }
         }
       }
     }
@@ -699,17 +729,16 @@
 
   function fluidStep(dt) {
     simTime += dt;
-    injectBlowers(dt);
-    project(28);
+    injectBlowers();
+    project(32);
     vorticityConfinement(dt);
     if (params.visc > 0) diffuseVelocity(params.visc, dt);
     advectVelocity(dt);
-    project(18);
+    project(20);
 
     if (params.diff > 0) diffuseScalar(dens, dens0, params.diff, dt, 4);
     advectDensity(dt);
 
-    // Gentle decay so jet maintains strong reach across entire wind tunnel
     for (let k = 0; k < size; k++) {
       dens[k] *= 0.9965;
       u[k] *= 0.9992;
@@ -834,7 +863,6 @@
     mctx.drawImage(gridCache, 0, 0);
   }
 
-  // Vivid, high-contrast wind visualization (transparent idle air + energetic cyan/white jet cores)
   function renderFluidDensity() {
     const data = fluidImgData.data;
     const speedNorm = 1.0 / Math.max(40, params.force * 26);
@@ -854,14 +882,12 @@
         const vy = 0.5 * (v[idx] + v[idx + stride]);
         const spd = clamp(Math.hypot(ux, vy) * speedNorm, 0, 1.25);
 
-        // Combine smoke density and kinetic speed so fast airflow always reads powerfully
         const energy = clamp(d * 0.85 + spd * 0.35, 0, 1);
         if (energy < 0.015) {
           data[dpix + 3] = 0;
           continue;
         }
 
-        // Deep aero-blue -> vibrant cyan -> bright white-cyan core at peak speed
         const core = clamp((spd - 0.35) * 1.4, 0, 1);
         const r = 18 + 62 * d + 175 * core * energy;
         const g = 105 + 110 * d + 70 * core;
@@ -900,7 +926,6 @@
     return { x: o.x * W, y: o.y * H, w: o.w * W, h: o.h * H };
   }
 
-  // Renders walls from the EXACT same grid mask as rasterizeObstacles()
   function drawWallSprite(o) {
     const cellW = W / N;
     const cellH = H / M;
@@ -936,7 +961,6 @@
       }
     }
 
-    // Crisp 1-cell border outline around obstacle silhouette
     mctx.fillStyle = '#3b4252';
     for (let j = gy0; j <= gy1; j++) {
       const ny = (j - 0.5) / M;
@@ -964,13 +988,11 @@
     mctx.translate(cx, cy);
     mctx.rotate((o.angle || 0) * Math.PI / 180);
 
-    // Body
     mctx.fillStyle = '#2d374b';
     mctx.fillRect(-r.w / 2, -r.h / 2, r.w, r.h);
     mctx.fillStyle = '#475572';
     mctx.fillRect(-r.w / 2 + 3, -r.h / 2 + 3, r.w - 6, r.h - 6);
 
-    // Animated fan blades
     const spin = paused ? 0 : simTime * params.force * 2.2;
     mctx.save();
     mctx.rotate(spin);
@@ -981,7 +1003,6 @@
     mctx.fillRect(-bladeLen / 2, -bw / 2, bladeLen, bw);
     mctx.restore();
 
-    // Direction arrow
     mctx.fillStyle = '#ffffff';
     mctx.beginPath();
     mctx.moveTo(r.w / 2 - 2, 0);
@@ -1075,7 +1096,7 @@
   });
 
   mainCanvas.addEventListener('pointerdown', (e) => {
-    if (e.button === 2) return; // handled by contextmenu
+    if (e.button === 2) return;
     e.preventDefault();
     mainCanvas.setPointerCapture(e.pointerId);
     const ptr = getPointer(e);
@@ -1088,7 +1109,6 @@
     }
 
     if (currentTool === 'select') {
-      // Check resize handle of currently selected object first
       if (selectedId !== null) {
         const sel = objects.find(o => o.id === selectedId);
         if (sel && isOnResizeHandle(sel, ptr.px, ptr.py)) {
@@ -1106,7 +1126,6 @@
       if (hit) {
         const now = performance.now();
         if (lastTapId === hit.id && (now - lastTapTime) < DOUBLE_TAP_DELAY) {
-          // Double-click / double-tap rotates 90 degrees
           hit.angle = ((hit.angle || 0) + 90) % 360;
           lastTapTime = 0;
           lastTapId = null;
@@ -1127,7 +1146,6 @@
           moved: false
         };
 
-        // Long press deletes object if pointer doesn't move
         longPressTimer = setTimeout(() => {
           if (pointerDownInfo && !pointerDownInfo.moved) {
             deleteObjectById(hit.id);
@@ -1141,7 +1159,6 @@
       return;
     }
 
-    // Creating a new wall or blower
     if (currentTool === 'blower') {
       const defaultW = Math.min(0.08, 56 / Math.max(1, W));
       const defaultH = Math.min(0.11, 56 / Math.max(1, H));
@@ -1159,7 +1176,6 @@
       return;
     }
 
-    // Drag to draw wall shapes
     pointerDownInfo = {
       action: 'drawNew',
       tool: currentTool,
@@ -1345,13 +1361,13 @@
     showStreamlines = e.target.checked;
   });
 
-  // Starter demo scene (Blower + Circle + Triangle + Rect)
+  // Centered starter scene: straight jet splits symmetrically around circle
   function loadStarterScene() {
     objects = [
-      { id: nextId++, type: 'blower', x: 0.05, y: 0.42, w: 0.06, h: 0.14, angle: 0 },
-      { id: nextId++, type: 'wall', shape: 'circle', x: 0.34, y: 0.37, w: 0.12, h: 0.22, angle: 0 },
-      { id: nextId++, type: 'wall', shape: 'triangle', x: 0.62, y: 0.28, w: 0.12, h: 0.22, angle: 270 },
-      { id: nextId++, type: 'wall', shape: 'rect', x: 0.65, y: 0.64, w: 0.14, h: 0.14, angle: 0 }
+      { id: nextId++, type: 'blower', x: 0.05, y: 0.43, w: 0.06, h: 0.14, angle: 0 },
+      { id: nextId++, type: 'wall', shape: 'circle', x: 0.34, y: 0.39, w: 0.11, h: 0.22, angle: 0 },
+      { id: nextId++, type: 'wall', shape: 'triangle', x: 0.62, y: 0.24, w: 0.12, h: 0.22, angle: 270 },
+      { id: nextId++, type: 'wall', shape: 'rect', x: 0.64, y: 0.62, w: 0.14, h: 0.14, angle: 0 }
     ];
     rasterizeObstacles();
   }
