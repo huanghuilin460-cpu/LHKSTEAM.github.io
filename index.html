@@ -169,12 +169,12 @@
       <input type="range" id="forceSlider" min="1" max="15" step="0.5" value="8">
     </div>
     <div class="ctrl">
-      <span>扩散 DIFFUSION <span class="val" id="diffVal">0.001</span></span>
-      <input type="range" id="diffSlider" min="0" max="20" step="1" value="1">
+      <span>扩散 DIFFUSION <span class="val" id="diffVal">0.003</span></span>
+      <input type="range" id="diffSlider" min="0" max="20" step="1" value="3">
     </div>
     <div class="ctrl">
-      <span>粘度 VISCOSITY <span class="val" id="viscVal">0.000</span></span>
-      <input type="range" id="viscSlider" min="0" max="20" step="1" value="0">
+      <span>粘度 VISCOSITY <span class="val" id="viscVal">0.012</span></span>
+      <input type="range" id="viscSlider" min="0" max="50" step="1" value="12">
     </div>
     <div class="chk">
       <label><input type="checkbox" id="streamToggle"> 流线粒子<br>STREAMLINES</label>
@@ -185,7 +185,7 @@
     <canvas id="fluidCanvas"></canvas>
     <canvas id="mainCanvas"></canvas>
     <div id="topHint">双击物体旋转方向 · 拖拽右下角缩放 · 长按/右键删除</div>
-    <div id="hint">拖拽放置墙体和鼓风机，位置完全自由（非网格吸附）。选中物体后拖右下角蓝色小方块可缩放大小；双击物体可切换朝向。右键/长按物体可删除。</div>
+    <div id="hint">拖拽放置墙体和鼓风机，位置完全自由（非网格吸附）。调高粘度可增强流体贴壁缠绕与尾流回卷效果；双击物体切换朝向，右键/长按删除。</div>
     <div id="errorLog"></div>
   </div>
 </div>
@@ -243,7 +243,7 @@
   let lastTapId = null;
   const DOUBLE_TAP_DELAY = 320;
 
-  let params = { force: 8.0, diff: 0.001, visc: 0.0 };
+  let params = { force: 8.0, diff: 0.003, visc: 0.012 };
 
   const TOOL_NAMES = {
     select: '选择',
@@ -255,11 +255,10 @@
   };
 
   /* =====================================================================
-     SYMMETRIC STAGGERED MAC GRID FLUID SOLVER (RED-BLACK SOR)
-     - u[IX(i,j)]: horizontal velocity on LEFT face of cell (i,j) -> (i, j+0.5)
-     - v[IX(i,j)]: vertical velocity on TOP face of cell (i,j)    -> (i+0.5, j)
-     - dens[IX(i,j)]: smoke density at cell center                -> (i+0.5, j+0.5)
-     - s[IX(i,j)]: 1 = fluid cell, 0 = solid obstacle cell
+     SYMMETRIC STAGGERED MAC GRID FLUID SOLVER
+     - Red-Black SOR pressure projection (100% symmetric, zero downward drift)
+     - Implicit Red-Black viscous diffusion with no-slip wall boundary layer
+     - Wake-enhancing vorticity confinement for realistic rear recirculation
      ===================================================================== */
   let N = SIM_N, M = SIM_M;
   let stride = N + 2;
@@ -391,9 +390,7 @@
   }
 
   // Strictly symmetric ghost-cell padding: NEVER overwrites active domain faces
-  // (u[1..N+1, 1..M] and v[1..N, 1..M+1] remain untouched)
   function fillGhostCells() {
-    // Top & bottom exterior ghost rows for u and dens
     for (let i = 1; i <= N + 1; i++) {
       u[IX(i, 0)] = u[IX(i, 1)];
       u[IX(i, M + 1)] = u[IX(i, M)];
@@ -401,9 +398,8 @@
     for (let i = 0; i <= N + 1; i++) {
       dens[IX(i, 0)] = 0;
       dens[IX(i, M + 1)] = 0;
+      v[IX(i, 0)] = v[IX(i, 1)];
     }
-
-    // Left & right exterior ghost columns for v and dens
     for (let j = 1; j <= M + 1; j++) {
       v[IX(0, j)] = v[IX(1, j)];
       v[IX(N + 1, j)] = v[IX(N, j)];
@@ -413,16 +409,11 @@
       dens[IX(0, j)] = 0;
       dens[IX(N + 1, j)] = 0;
     }
-
-    // Top exterior ghost row for v
-    for (let i = 0; i <= N + 1; i++) {
-      v[IX(i, 0)] = v[IX(i, 1)];
-    }
   }
 
-  // Alternating Red-Black SOR projection: 100% symmetric in X and Y (zero downward drift)
+  // Alternating Red-Black SOR projection: strong pressure coupling pulls flow around back of obstacles
   function project(iters) {
-    const omega = 1.80;
+    const omega = 1.85;
     for (let iter = 0; iter < iters; iter++) {
       const firstColor = iter & 1;
       for (let pass = 0; pass < 2; pass++) {
@@ -520,7 +511,6 @@
     u0.set(u);
     v0.set(v);
 
-    // Advect u on vertical faces (i, j+0.5)
     for (let j = 1; j <= M; j++) {
       const row = j * stride;
       for (let i = 1; i <= N + 1; i++) {
@@ -533,7 +523,6 @@
       }
     }
 
-    // Advect v on horizontal faces (i+0.5, j)
     for (let j = 1; j <= M + 1; j++) {
       const row = j * stride;
       for (let i = 1; i <= N; i++) {
@@ -567,13 +556,15 @@
 
   function diffuseScalar(field, field0, rate, dt, iters) {
     if (rate <= 0) return;
-    const a = dt * rate * 140;
+    const a = dt * rate * 240;
     field0.set(field);
     for (let k = 0; k < iters; k++) {
+      const firstColor = k & 1;
       for (let pass = 0; pass < 2; pass++) {
+        const color = firstColor ^ pass;
         for (let j = 1; j <= M; j++) {
           const row = j * stride;
-          const startI = 1 + ((j + pass) & 1);
+          const startI = 1 + ((j + color) & 1);
           for (let i = startI; i <= N; i += 2) {
             const idx = row + i;
             if (s[idx] === 0) { field[idx] = 0; continue; }
@@ -589,29 +580,71 @@
     }
   }
 
+  // Implicit Red-Black viscous velocity diffusion:
+  // - Transfers momentum laterally so fast jets entrain & pull stagnant wake air
+  // - Applies physical no-slip shear on solid walls, creating boundary layers & Coanda wrap-around
+  // - 100% symmetric in X and Y (zero drift)
   function diffuseVelocity(rate, dt) {
     if (rate <= 0) return;
-    const alpha = clamp(dt * rate * 80, 0, 0.24);
+    const a = dt * rate * 1650;
+    const inv4 = 1 / (1 + 4 * a);
+    const inv3 = 1 / (1 + 3 * a);
+    const iters = 6;
+
     fillGhostCells();
     u0.set(u);
     v0.set(v);
-    for (let j = 1; j <= M; j++) {
-      const row = j * stride;
-      for (let i = 1; i <= N; i++) {
-        const idx = row + i;
-        if (s[idx] !== 0 && s[idx - 1] !== 0) {
-          u[idx] = u0[idx] + alpha * (u0[idx - 1] + u0[idx + 1] + u0[idx - stride] + u0[idx + stride] - 4 * u0[idx]);
+
+    for (let k = 0; k < iters; k++) {
+      const firstColor = k & 1;
+      for (let pass = 0; pass < 2; pass++) {
+        const color = firstColor ^ pass;
+
+        // Diffuse u on vertical faces i = 1..N+1, j = 1..M
+        for (let j = 1; j <= M; j++) {
+          const row = j * stride;
+          const startI = 1 + ((j + color) & 1);
+          for (let i = startI; i <= N + 1; i += 2) {
+            const idx = row + i;
+            if (s[idx] === 0 || s[idx - 1] === 0) { u[idx] = 0; continue; }
+            if (i === 1) {
+              u[idx] = (u0[idx] + a * (u[idx + 1] + u[idx - stride] + u[idx + stride])) * inv3;
+            } else if (i === N + 1) {
+              u[idx] = (u0[idx] + a * (u[idx - 1] + u[idx - stride] + u[idx + stride])) * inv3;
+            } else {
+              u[idx] = (u0[idx] + a * (u[idx - 1] + u[idx + 1] + u[idx - stride] + u[idx + stride])) * inv4;
+            }
+          }
         }
-        if (s[idx] !== 0 && s[idx - stride] !== 0) {
-          v[idx] = v0[idx] + alpha * (v0[idx - 1] + v0[idx + 1] + v0[idx - stride] + v0[idx + stride] - 4 * v0[idx]);
+
+        // Diffuse v on horizontal faces i = 1..N, j = 1..M+1
+        for (let j = 1; j <= M + 1; j++) {
+          const row = j * stride;
+          const startI = 1 + ((j + color) & 1);
+          for (let i = startI; i <= N; i += 2) {
+            const idx = row + i;
+            if (s[idx] === 0 || s[idx - stride] === 0) { v[idx] = 0; continue; }
+            if (j === 1) {
+              v[idx] = (v0[idx] + a * (v[idx - 1] + v[idx + 1] + v[idx + stride])) * inv3;
+            } else if (j === M + 1) {
+              v[idx] = (v0[idx] + a * (v[idx - 1] + v[idx + 1] + v[idx - stride])) * inv3;
+            } else {
+              v[idx] = (v0[idx] + a * (v[idx - 1] + v[idx + 1] + v[idx - stride] + v[idx + stride])) * inv4;
+            }
+          }
         }
       }
+      fillGhostCells();
     }
     enforceSolidBoundaries();
   }
 
+  // Wake-filling vorticity confinement: rolls separated shear layers into eddies behind obstacles
   function vorticityConfinement(dt) {
-    const eps = 1.4;
+    // Active eddies at low-to-medium viscosity; smoothly calms down at ultra-thick viscosity
+    const eps = 3.6 / (1 + params.visc * 45);
+    if (eps < 0.2) return;
+
     for (let j = 1; j <= M; j++) {
       const row = j * stride;
       for (let i = 1; i <= N; i++) {
@@ -624,30 +657,38 @@
         curlField[idx] = (vRgt - vLft) * 0.5 - (uBot - uTop) * 0.5;
       }
     }
+
+    const maxKick = 24.0;
     for (let j = 2; j < M; j++) {
       const row = j * stride;
       for (let i = 2; i < N; i++) {
         const idx = row + i;
-        if (s[idx] === 0 || s[idx - 1] === 0 || s[idx + 1] === 0 || s[idx - stride] === 0 || s[idx + stride] === 0) continue;
+        if (s[idx] === 0) continue;
         let nx = (Math.abs(curlField[idx + 1]) - Math.abs(curlField[idx - 1])) * 0.5;
         let ny = (Math.abs(curlField[idx + stride]) - Math.abs(curlField[idx - stride])) * 0.5;
         const len = Math.hypot(nx, ny) + 1e-5;
         nx /= len;
         ny /= len;
         const c = curlField[idx];
-        const fx = eps * dt * (ny * c);
-        const fy = eps * dt * (-nx * c);
-        u[idx] += fx * 0.5;
-        u[idx + 1] += fx * 0.5;
-        v[idx] += fy * 0.5;
-        v[idx + stride] += fy * 0.5;
+        let fx = eps * dt * (ny * c);
+        let fy = eps * dt * (-nx * c);
+        const fMag = Math.hypot(fx, fy);
+        if (fMag > maxKick) {
+          const scale = maxKick / fMag;
+          fx *= scale;
+          fy *= scale;
+        }
+        if (s[idx - 1] !== 0) u[idx] += fx * 0.5;
+        if (s[idx + 1] !== 0) u[idx + 1] += fx * 0.5;
+        if (s[idx - stride] !== 0) v[idx] += fy * 0.5;
+        if (s[idx + stride] !== 0) v[idx + stride] += fy * 0.5;
       }
     }
   }
 
   // Straight, symmetric, high-momentum directional blower jet
   function injectBlowers() {
-    const jetSpeed = params.force * 28.0;
+    const jetSpeed = params.force * 32.0;
     for (const o of objects) {
       if (o.type !== 'blower') continue;
       const aabb = getWorldAABB(o);
@@ -670,19 +711,17 @@
         const ix1 = dirX === 1 ? Math.min(N, x1 + 1) : Math.min(N, Math.ceil((x0 + x1) * 0.5));
         const spanLen = Math.max(1, y1 - y0);
 
-        // Straighten transverse v cleanly across the entire nozzle
         for (let j = y0; j <= y1 + 1; j++) {
           for (let i = ix0; i <= ix1; i++) {
             v[IX(i, j)] = 0;
           }
         }
 
-        // Inject symmetric straight horizontal velocity
         for (let j = y0; j <= y1; j++) {
           const pos = (j - y0) / spanLen;
           const profile = 0.85 + 0.20 * Math.sin(pos * Math.PI);
           const target = dirX * jetSpeed * profile;
-          const stripe = 0.82 + 0.18 * Math.pow(Math.sin(pos * Math.PI * 5), 2);
+          const stripe = 0.84 + 0.16 * Math.pow(Math.sin(pos * Math.PI * 5), 2);
 
           for (let i = ix0; i <= ix1 + 1; i++) {
             if (i <= N + 1 && s[IX(i, j)] !== 0 && s[IX(i - 1, j)] !== 0) {
@@ -699,19 +738,17 @@
         const iy1 = dirY === 1 ? Math.min(M, y1 + 1) : Math.min(M, Math.ceil((y0 + y1) * 0.5));
         const spanLen = Math.max(1, x1 - x0);
 
-        // Straighten transverse u cleanly across the entire nozzle
         for (let j = iy0; j <= iy1; j++) {
           for (let i = x0; i <= x1 + 1; i++) {
             u[IX(i, j)] = 0;
           }
         }
 
-        // Inject symmetric straight vertical velocity
         for (let i = x0; i <= x1; i++) {
           const pos = (i - x0) / spanLen;
           const profile = 0.85 + 0.20 * Math.sin(pos * Math.PI);
           const target = dirY * jetSpeed * profile;
-          const stripe = 0.82 + 0.18 * Math.pow(Math.sin(pos * Math.PI * 5), 2);
+          const stripe = 0.84 + 0.16 * Math.pow(Math.sin(pos * Math.PI * 5), 2);
 
           for (let j = iy0; j <= iy1 + 1; j++) {
             if (j <= M + 1 && s[IX(i, j)] !== 0 && s[IX(i, j - 1)] !== 0) {
@@ -730,19 +767,19 @@
   function fluidStep(dt) {
     simTime += dt;
     injectBlowers();
-    project(32);
+    project(36);
     vorticityConfinement(dt);
     if (params.visc > 0) diffuseVelocity(params.visc, dt);
     advectVelocity(dt);
-    project(20);
+    project(24);
 
     if (params.diff > 0) diffuseScalar(dens, dens0, params.diff, dt, 4);
     advectDensity(dt);
 
     for (let k = 0; k < size; k++) {
-      dens[k] *= 0.9965;
-      u[k] *= 0.9992;
-      v[k] *= 0.9992;
+      dens[k] *= 0.998;
+      u[k] *= 0.9996;
+      v[k] *= 0.9996;
     }
   }
 
@@ -763,7 +800,7 @@
     }
     p.px = p.x;
     p.py = p.y;
-    p.life = 70 + Math.random() * 110;
+    p.life = 80 + Math.random() * 120;
   }
 
   function initParticles() {
@@ -790,7 +827,7 @@
       const gi = clampi(Math.floor(p.x), 0, N + 1);
       const gj = clampi(Math.floor(p.y), 0, M + 1);
       const speed = Math.hypot(vu, vv);
-      if (p.life <= 0 || p.x < 1 || p.x > N + 1 || p.y < 1 || p.y > M + 1 || s[IX(gi, gj)] === 0 || speed < 1.5) {
+      if (p.life <= 0 || p.x < 1 || p.x > N + 1 || p.y < 1 || p.y > M + 1 || s[IX(gi, gj)] === 0 || speed < 1.0) {
         respawnParticle(p);
       }
     }
@@ -865,7 +902,7 @@
 
   function renderFluidDensity() {
     const data = fluidImgData.data;
-    const speedNorm = 1.0 / Math.max(40, params.force * 26);
+    const speedNorm = 1.0 / Math.max(40, params.force * 28);
 
     for (let j = 1; j <= M; j++) {
       const row = j * stride;
@@ -882,17 +919,17 @@
         const vy = 0.5 * (v[idx] + v[idx + stride]);
         const spd = clamp(Math.hypot(ux, vy) * speedNorm, 0, 1.25);
 
-        const energy = clamp(d * 0.85 + spd * 0.35, 0, 1);
+        const energy = clamp(d * 0.90 + spd * 0.32, 0, 1);
         if (energy < 0.015) {
           data[dpix + 3] = 0;
           continue;
         }
 
-        const core = clamp((spd - 0.35) * 1.4, 0, 1);
-        const r = 18 + 62 * d + 175 * core * energy;
+        const core = clamp((spd - 0.32) * 1.35, 0, 1);
+        const r = 18 + 64 * d + 175 * core * energy;
         const g = 105 + 110 * d + 70 * core;
         const b = 215 + 40 * d;
-        const a = clamp(Math.pow(energy, 0.65) * 245, 0, 245);
+        const a = clamp(Math.pow(energy, 0.62) * 245, 0, 245);
 
         data[dpix]     = clampi(r, 0, 255);
         data[dpix + 1] = clampi(g, 0, 255);
@@ -906,7 +943,7 @@
   }
 
   function renderParticles() {
-    mctx.strokeStyle = 'rgba(20, 34, 58, 0.7)';
+    mctx.strokeStyle = 'rgba(20, 34, 58, 0.72)';
     mctx.lineWidth = 1.5;
     mctx.beginPath();
     for (const p of particles) {
@@ -1361,7 +1398,6 @@
     showStreamlines = e.target.checked;
   });
 
-  // Centered starter scene: straight jet splits symmetrically around circle
   function loadStarterScene() {
     objects = [
       { id: nextId++, type: 'blower', x: 0.05, y: 0.43, w: 0.06, h: 0.14, angle: 0 },
