@@ -108,7 +108,7 @@
       z-index: 4;
       font-size: 11px;
       color: #4a5066;
-      background: rgba(255,255,255,0.75);
+      background: rgba(255,255,255,0.78);
       padding: 6px 14px;
       border: 1px solid rgba(0,0,0,0.15);
       line-height: 1.5;
@@ -118,14 +118,14 @@
     }
     #hint {
       position: absolute; left: 10px; bottom: 10px; z-index: 4;
-      font-size: 10px; color: #4a5066; background: rgba(255,255,255,0.55);
+      font-size: 10px; color: #4a5066; background: rgba(255,255,255,0.65);
       padding: 6px 8px; border: 1px solid rgba(0,0,0,0.15); max-width: 260px; line-height: 1.5;
       pointer-events: none;
     }
     #errorLog {
       position: absolute; top: 10px; right: 10px; z-index: 10;
-      background: rgba(255,0,0,0.8); color: white; padding: 8px; font-size: 12px;
-      display: none; max-width: 300px; word-wrap: break-word;
+      background: rgba(255,0,0,0.85); color: white; padding: 8px; font-size: 12px;
+      display: none; max-width: 320px; word-wrap: break-word;
     }
   </style>
 </head>
@@ -165,12 +165,12 @@
     <button id="playPause" title="暂停/继续模拟">⏸</button>
     <div class="sep"></div>
     <div class="ctrl">
-      <span>风力 FORCE <span class="val" id="forceVal">6.0</span></span>
-      <input type="range" id="forceSlider" min="1" max="15" step="0.5" value="6">
+      <span>风力 FORCE <span class="val" id="forceVal">8.0</span></span>
+      <input type="range" id="forceSlider" min="1" max="15" step="0.5" value="8">
     </div>
     <div class="ctrl">
-      <span>扩散 DIFFUSION <span class="val" id="diffVal">0.002</span></span>
-      <input type="range" id="diffSlider" min="0" max="20" step="1" value="2">
+      <span>扩散 DIFFUSION <span class="val" id="diffVal">0.001</span></span>
+      <input type="range" id="diffSlider" min="0" max="20" step="1" value="1">
     </div>
     <div class="ctrl">
       <span>粘度 VISCOSITY <span class="val" id="viscVal">0.000</span></span>
@@ -189,11 +189,12 @@
     <div id="errorLog"></div>
   </div>
 </div>
+
 <script>
 (function(){
   "use strict";
-  // 捕获运行时错误
-  window.onerror = function(msg, url, line, col, error) {
+
+  window.onerror = function(msg, url, line) {
     const log = document.getElementById('errorLog');
     if (log) {
       log.style.display = 'block';
@@ -208,14 +209,10 @@
   const fctx = fluidCanvas.getContext('2d');
   const mctx = mainCanvas.getContext('2d', { alpha: false });
 
-  // 离屏画布：缓存网格背景
   const gridCache = document.createElement('canvas');
   const gridCtx = gridCache.getContext('2d');
-
-  // 像素砖块图案缓存
   let brickPattern = null;
 
-  // 关闭抗锯齿 + 兼容旧版 WebKit
   function disableSmoothing(ctx) {
     ctx.imageSmoothingEnabled = false;
     ctx.webkitImageSmoothingEnabled = false;
@@ -225,426 +222,547 @@
   disableSmoothing(gridCtx);
 
   let W = 0, H = 0;
-  const SIM_N = 240;
-  let SIM_M = 160;
+  const SIM_N = 200;
+  let SIM_M = 120;
   let paused = false;
   let currentTool = 'select';
   let objects = [];
   let nextId = 1;
   let selectedId = null;
   let pointerDownInfo = null;
-  let longPressTimer = null; // 修复：补上长按定时器声明
+  let longPressTimer = null;
   let showStreamlines = false;
+  let simTime = 0;
 
-  // FPS 统计
+  // FPS
   let fps = 0;
   let fpsFrames = 0;
   let fpsLastTime = performance.now();
   const fpsValLabel = document.getElementById('fpsVal');
 
-  // 双击判定
+  // Double-tap / double-click detection
   let lastTapTime = 0;
   let lastTapId = null;
-  const DOUBLE_TAP_DELAY = 300;
+  const DOUBLE_TAP_DELAY = 320;
 
-  let params = { force: 6.0, diff: 0.002, visc: 0.0 };
+  let params = { force: 8.0, diff: 0.001, visc: 0.0 };
 
-  /* 流体求解器 */
+  const TOOL_NAMES = {
+    select: '选择',
+    wall: '矩形墙',
+    'wall-tri': '三角墙',
+    'wall-circle': '圆形墙',
+    blower: '鼓风机',
+    delete: '删除'
+  };
+
+  /* =====================================================================
+     STAGGERED MAC GRID FLUID SOLVER
+     - u[IX(i,j)]: horizontal velocity on LEFT face of cell (i,j) -> (i, j+0.5)
+     - v[IX(i,j)]: vertical velocity on TOP face of cell (i,j)    -> (i+0.5, j)
+     - dens[IX(i,j)]: smoke density at center of cell (i,j)       -> (i+0.5, j+0.5)
+     - s[IX(i,j)]: 1 = fluid cell, 0 = solid obstacle cell
+     ===================================================================== */
   let N = SIM_N, M = SIM_M;
-  let size = (N+2)*(M+2);
-  let u, v, u0, v0, dens, dens0, curlField, obstacle;
+  let stride = N + 2;
+  let size = (N + 2) * (M + 2);
+  let u, v, u0, v0, dens, dens0, curlField, s;
 
-  function IX(i,j) { return i + (N+2)*j; }
+  function IX(i, j) { return i + stride * j; }
+  function clamp(x, lo, hi) { return x < lo ? lo : (x > hi ? hi : x); }
+  function clampi(x, lo, hi) { return x < lo ? lo : (x > hi ? hi : x); }
 
   function allocateFields() {
-    N = SIM_N; M = SIM_M;
-    size = (N+2)*(M+2);
-    u = new Float32Array(size); v = new Float32Array(size);
-    u0 = new Float32Array(size); v0 = new Float32Array(size);
-    dens = new Float32Array(size); dens0 = new Float32Array(size);
+    N = SIM_N;
+    M = SIM_M;
+    stride = N + 2;
+    size = (N + 2) * (M + 2);
+    u = new Float32Array(size);
+    v = new Float32Array(size);
+    u0 = new Float32Array(size);
+    v0 = new Float32Array(size);
+    dens = new Float32Array(size);
+    dens0 = new Float32Array(size);
     curlField = new Float32Array(size);
-    obstacle = new Uint8Array(size);
+    s = new Uint8Array(size);
+    s.fill(1);
   }
   allocateFields();
 
-  function clampi(x, lo, hi) { return x < lo ? lo : (x > hi ? hi : x); }
-
-  function set_bnd(b, x) {
-    for (let i = 1; i <= N; i++) {
-      x[IX(i, 0)]   = x[IX(i, 1)];
-      x[IX(i, M+1)] = x[IX(i, M)];
-    }
-    for (let j = 1; j <= M; j++) {
-      x[IX(0, j)]   = x[IX(1, j)];
-      x[IX(N+1, j)] = x[IX(N, j)];
-    }
-    x[IX(0, 0)]       = 0.5 * (x[IX(1, 0)] + x[IX(0, 1)]);
-    x[IX(0, M+1)]     = 0.5 * (x[IX(1, M+1)] + x[IX(0, M)]);
-    x[IX(N+1, 0)]     = 0.5 * (x[IX(N, 0)] + x[IX(N+1, 1)]);
-    x[IX(N+1, M+1)]   = 0.5 * (x[IX(N, M+1)] + x[IX(N+1, M)]);
-
-    for (let j = 1; j <= M; j++) {
-      for (let i = 1; i <= N; i++) {
-        if (obstacle[IX(i, j)]) x[IX(i, j)] = 0;
-      }
+  // ===== UNIFIED GEOMETRY & COLLISION HELPERS =====
+  function getWorldAABB(o) {
+    const cx = o.x + o.w / 2;
+    const cy = o.y + o.h / 2;
+    const angle = ((o.angle || 0) % 360 + 360) % 360;
+    if (angle === 0 || angle === 180) {
+      return { x: o.x, y: o.y, w: o.w, h: o.h, cx, cy };
+    } else {
+      return {
+        x: cx - o.h / 2,
+        y: cy - o.w / 2,
+        w: o.h,
+        h: o.w,
+        cx,
+        cy
+      };
     }
   }
 
-  /* 障碍物边界反弹 + 溅射扰动 */
-  function obstacleBounceSplash() {
-    const bounce = 0.6; 
-    const perturb = 0.5;
-    const forceBase = params.force * 0.15;
-    for (let j = 1; j <= M; j++) {
-      for (let i = 1; i <= N; i++) {
-        if (!obstacle[IX(i, j)]) continue;
-        if (j > 1 && !obstacle[IX(i, j-1)]) {
-          const idx = IX(i, j-1);
-          if (v[idx] > 0) v[idx] = -bounce * v[idx];
-          u[idx] += (Math.random() - 0.5) * perturb * forceBase;
-        }
-        if (j < M && !obstacle[IX(i, j+1)]) {
-          const idx = IX(i, j+1);
-          if (v[idx] < 0) v[idx] = -bounce * v[idx];
-          u[idx] += (Math.random() - 0.5) * perturb * forceBase;
-        }
-        if (i > 1 && !obstacle[IX(i-1, j)]) {
-          const idx = IX(i-1, j);
-          if (u[idx] > 0) u[idx] = -bounce * u[idx];
-          v[idx] += (Math.random() - 0.5) * perturb * forceBase;
-        }
-        if (i < N && !obstacle[IX(i+1, j)]) {
-          const idx = IX(i+1, j);
-          if (u[idx] < 0) u[idx] = -bounce * u[idx];
-          v[idx] += (Math.random() - 0.5) * perturb * forceBase;
-        }
+  // Exact point-in-shape test in normalized [0..1] stage coordinates
+  function isPointInWallShape(o, aabb, nx, ny) {
+    if (nx < aabb.x || nx > aabb.x + aabb.w || ny < aabb.y || ny > aabb.y + aabb.h) {
+      return false;
+    }
+    const shape = o.shape || 'rect';
+    if (shape === 'rect') return true;
+
+    if (shape === 'circle') {
+      const rx = Math.max(1e-5, aabb.w * 0.5);
+      const ry = Math.max(1e-5, aabb.h * 0.5);
+      const dx = (nx - aabb.cx) / rx;
+      const dy = (ny - aabb.cy) / ry;
+      return (dx * dx + dy * dy) <= 1.0;
+    }
+
+    if (shape === 'triangle') {
+      const angle = ((o.angle || 0) % 360 + 360) % 360;
+      const lx = (nx - aabb.x) / Math.max(1e-5, aabb.w); // 0..1 left to right
+      const ly = (ny - aabb.y) / Math.max(1e-5, aabb.h); // 0..1 top to bottom
+      if (angle === 0) {
+        // Apex at top center (0.5, 0)
+        return Math.abs(lx - 0.5) <= 0.5 * ly;
+      } else if (angle === 90) {
+        // Apex at right center (1, 0.5)
+        return Math.abs(ly - 0.5) <= 0.5 * (1 - lx);
+      } else if (angle === 180) {
+        // Apex at bottom center (0.5, 1)
+        return Math.abs(lx - 0.5) <= 0.5 * (1 - ly);
+      } else {
+        // 270: Apex at left center (0, 0.5)
+        return Math.abs(ly - 0.5) <= 0.5 * lx;
       }
     }
+    return false;
   }
 
-  // 修正扩散效果：防止蓝色空气被墙体吞噬，实现蘑菇云向外扩散的视觉效果
-  function bounceDensity() {
-    for (let j = 1; j <= M; j++) {
-      for (let i = 1; i <= N; i++) {
-        if (obstacle[IX(i, j)]) {
-          let d = dens[IX(i, j)];
-          if (d > 0) {
-            let neighbors = [];
-            if (i > 1 && !obstacle[IX(i-1, j)]) neighbors.push(IX(i-1, j));
-            if (i < N && !obstacle[IX(i+1, j)]) neighbors.push(IX(i+1, j));
-            if (j > 1 && !obstacle[IX(i, j-1)]) neighbors.push(IX(i, j-1));
-            if (j < M && !obstacle[IX(i, j+1)]) neighbors.push(IX(i, j+1));
-            if (neighbors.length > 0) {
-              let share = d / neighbors.length;
-              for (let n of neighbors) {
-                dens[n] += share * 1.5; 
-              }
-            }
-            dens[IX(i, j)] = 0;
+  function isPointInObject(o, nx, ny) {
+    const aabb = getWorldAABB(o);
+    if (o.type === 'wall') return isPointInWallShape(o, aabb, nx, ny);
+    return nx >= aabb.x && nx <= aabb.x + aabb.w && ny >= aabb.y && ny <= aabb.y + aabb.h;
+  }
+
+  // Rasterize all walls onto s[] using exact cell centers ((i-0.5)/N, (j-0.5)/M)
+  function rasterizeObstacles() {
+    s.fill(1);
+    for (const o of objects) {
+      if (o.type !== 'wall') continue;
+      const aabb = getWorldAABB(o);
+      const gx0 = clampi(Math.floor(aabb.x * N) + 1, 1, N);
+      const gy0 = clampi(Math.floor(aabb.y * M) + 1, 1, M);
+      const gx1 = clampi(Math.ceil((aabb.x + aabb.w) * N), 1, N);
+      const gy1 = clampi(Math.ceil((aabb.y + aabb.h) * M), 1, M);
+
+      for (let j = gy0; j <= gy1; j++) {
+        const ny = (j - 0.5) / M;
+        for (let i = gx0; i <= gx1; i++) {
+          const nx = (i - 0.5) / N;
+          if (isPointInWallShape(o, aabb, nx, ny)) {
+            s[IX(i, j)] = 0;
           }
         }
       }
     }
+    enforceSolidBoundaries();
   }
 
-  function lin_solve(b, x, x0, a, c, iters) {
-    const invC = 1 / c;
-    for (let k = 0; k < iters; k++) {
-      for (let j = 1; j <= M; j++) {
-        for (let i = 1; i <= N; i++) {
-          if (obstacle[IX(i, j)]) { x[IX(i, j)] = 0; continue; }
-          x[IX(i, j)] = (x0[IX(i, j)] + a * (x[IX(i-1, j)] + x[IX(i+1, j)] + x[IX(i, j-1)] + x[IX(i, j+1)])) * invC;
+  // Zero normal velocities on every face adjacent to a solid cell, plus open outer edges
+  function enforceSolidBoundaries() {
+    for (let j = 1; j <= M; j++) {
+      for (let i = 1; i <= N + 1; i++) {
+        if (s[IX(i, j)] === 0 || s[IX(i - 1, j)] === 0) {
+          u[IX(i, j)] = 0;
         }
       }
-      set_bnd(b, x);
     }
-  }
-
-  function diffuse(b, x, x0, diffRate, dt, iters) {
-    const a = dt * diffRate * N * M;
-    lin_solve(b, x, x0, a, 1 + 4*a, iters);
-  }
-
-  function advect(b, d, d0, velU, velV, dt) {
-    const dt0N = dt * N, dt0M = dt * M;
-    for (let j = 1; j <= M; j++) {
+    for (let j = 1; j <= M + 1; j++) {
       for (let i = 1; i <= N; i++) {
-        if (obstacle[IX(i, j)]) { d[IX(i, j)] = 0; continue; }
-        let x = i - dt0N * velU[IX(i, j)];
-        let y = j - dt0M * velV[IX(i, j)];
-        x = clampi(x, 0.5, N+0.5);
-        y = clampi(y, 0.5, M+0.5);
-        const i0 = Math.floor(x), i1 = i0 + 1;
-        const j0 = Math.floor(y), j1 = j0 + 1;
-        const s1 = x - i0, s0 = 1 - s1;
-        const t1 = y - j0, t0 = 1 - t1;
-        d[IX(i, j)] = s0 * (t0 * d0[IX(i0, j0)] + t1 * d0[IX(i0, j1)]) +
-                       s1 * (t0 * d0[IX(i1, j0)] + t1 * d0[IX(i1, j1)]);
+        if (s[IX(i, j)] === 0 || s[IX(i, j - 1)] === 0) {
+          v[IX(i, j)] = 0;
+        }
       }
     }
-    set_bnd(b, d);
-  }
-
-  function project(velU, velV, p, div, iters) {
-    const h = 1.0 / ((N + M) * 0.5);
     for (let j = 1; j <= M; j++) {
       for (let i = 1; i <= N; i++) {
-        if (obstacle[IX(i, j)]) { div[IX(i, j)] = 0; p[IX(i, j)] = 0; continue; }
-        div[IX(i, j)] = -0.5 * h * (velU[IX(i+1, j)] - velU[IX(i-1, j)] + velV[IX(i, j+1)] - velV[IX(i, j-1)]);
-        p[IX(i, j)] = 0;
+        if (s[IX(i, j)] === 0) dens[IX(i, j)] = 0;
       }
     }
-    set_bnd(0, div); set_bnd(0, p);
-    lin_solve(0, p, div, 1, 4, iters);
-    for (let j = 1; j <= M; j++) {
-      for (let i = 1; i <= N; i++) {
-        if (obstacle[IX(i, j)]) continue;
-        velU[IX(i, j)] -= 0.5 * (p[IX(i+1, j)] - p[IX(i-1, j)]) / h;
-        velV[IX(i, j)] -= 0.5 * (p[IX(i, j+1)] - p[IX(i, j-1)]) / h;
-      }
-    }
-    set_bnd(1, velU); set_bnd(2, velV);
   }
 
+  function applyOpenTunnelBoundaries() {
+    // Zero-gradient outflow on outer tunnel walls so wind travels freely across screen
+    for (let i = 1; i <= N; i++) {
+      u[IX(i, 0)] = u[IX(i, 1)];
+      u[IX(i, M + 1)] = u[IX(i, M)];
+      v[IX(i, 0)] = v[IX(i, 1)];
+      v[IX(i, M + 1)] = v[IX(i, M)];
+      dens[IX(i, 0)] = 0;
+      dens[IX(i, M + 1)] = 0;
+    }
+    for (let j = 1; j <= M; j++) {
+      u[IX(0, j)] = u[IX(1, j)];
+      u[IX(N + 1, j)] = u[IX(N, j)];
+      v[IX(0, j)] = v[IX(1, j)];
+      v[IX(N + 1, j)] = v[IX(N, j)];
+      dens[IX(0, j)] = 0;
+      dens[IX(N + 1, j)] = 0;
+    }
+  }
+
+  // Exact incompressible projection with SOR over-relaxation and watertight solid boundaries
+  function project(iters) {
+    const overRelaxation = 1.85;
+    for (let iter = 0; iter < iters; iter++) {
+      for (let j = 1; j <= M; j++) {
+        const row = j * stride;
+        for (let i = 1; i <= N; i++) {
+          const idx = row + i;
+          if (s[idx] === 0) continue;
+
+          const sx0 = s[idx - 1];
+          const sx1 = s[idx + 1];
+          const sy0 = s[idx - stride];
+          const sy1 = s[idx + stride];
+          const sumS = sx0 + sx1 + sy0 + sy1;
+          if (sumS === 0) continue;
+
+          const div = u[idx + 1] - u[idx] + v[idx + stride] - v[idx];
+          const p = (-div / sumS) * overRelaxation;
+
+          u[idx]          -= sx0 * p;
+          u[idx + 1]      += sx1 * p;
+          v[idx]          -= sy0 * p;
+          v[idx + stride] += sy1 * p;
+        }
+      }
+    }
+    applyOpenTunnelBoundaries();
+    enforceSolidBoundaries();
+  }
+
+  // Bilinear sample helper for staggered fields
+  function sampleField(field, x, y, dx, dy) {
+    const fx = clamp(x - dx, 0, N + 0.999);
+    const fy = clamp(y - dy, 0, M + 0.999);
+    const i0 = Math.floor(fx);
+    const j0 = Math.floor(fy);
+    const tx = fx - i0;
+    const ty = fy - j0;
+    const sx = 1 - tx;
+    const sy = 1 - ty;
+    const idx = i0 + stride * j0;
+    return sx * sy * field[idx] +
+           tx * sy * field[idx + 1] +
+           sx * ty * field[idx + stride] +
+           tx * ty * field[idx + stride + 1];
+  }
+
+  // Solid-aware bilinear sample for density so walls never eat smoke along surfaces
+  function sampleDensityFluidOnly(field, x, y) {
+    const fx = clamp(x - 0.5, 0, N + 0.999);
+    const fy = clamp(y - 0.5, 0, M + 0.999);
+    const i0 = Math.floor(fx);
+    const j0 = Math.floor(fy);
+    const tx = fx - i0;
+    const ty = fy - j0;
+    const sx = 1 - tx;
+    const sy = 1 - ty;
+
+    const idx00 = i0 + stride * j0;
+    const idx10 = idx00 + 1;
+    const idx01 = idx00 + stride;
+    const idx11 = idx01 + 1;
+
+    const w00 = sx * sy * s[idx00];
+    const w10 = tx * sy * s[idx10];
+    const w01 = sx * ty * s[idx01];
+    const w11 = tx * ty * s[idx11];
+    const wSum = w00 + w10 + w01 + w11;
+    if (wSum < 1e-6) return 0;
+
+    return (w00 * field[idx00] + w10 * field[idx10] + w01 * field[idx01] + w11 * field[idx11]) / wSum;
+  }
+
+  // Substepped backtrace that stops right before entering any solid cell (zero tunneling!)
+  function traceBackSafe(x0, y0, dx, dy) {
+    const dist = Math.max(Math.abs(dx), Math.abs(dy));
+    const steps = dist <= 0.75 ? 1 : Math.min(10, Math.ceil(dist * 1.5));
+    const stepX = dx / steps;
+    const stepY = dy / steps;
+    let cx = x0, cy = y0;
+    for (let k = 0; k < steps; k++) {
+      const nx = clamp(cx - stepX, 0.5, N + 1.49);
+      const ny = clamp(cy - stepY, 0.5, M + 1.49);
+      const ci = clampi(Math.floor(nx), 0, N + 1);
+      const cj = clampi(Math.floor(ny), 0, M + 1);
+      if (s[IX(ci, cj)] === 0) break;
+      cx = nx;
+      cy = ny;
+    }
+    return [cx, cy];
+  }
+
+  function advectVelocity(dt) {
+    u0.set(u);
+    v0.set(v);
+
+    // Advect u on vertical faces (i, j+0.5)
+    for (let j = 1; j <= M; j++) {
+      const row = j * stride;
+      for (let i = 1; i <= N + 1; i++) {
+        const idx = row + i;
+        if (s[idx] === 0 || s[idx - 1] === 0) { u[idx] = 0; continue; }
+        const ux = u0[idx];
+        const vy = 0.25 * (v0[idx - 1] + v0[idx] + v0[idx - 1 + stride] + v0[idx + stride]);
+        const [bx, by] = traceBackSafe(i, j + 0.5, dt * ux, dt * vy);
+        u[idx] = sampleField(u0, bx, by, 0, 0.5);
+      }
+    }
+
+    // Advect v on horizontal faces (i+0.5, j)
+    for (let j = 1; j <= M + 1; j++) {
+      const row = j * stride;
+      for (let i = 1; i <= N; i++) {
+        const idx = row + i;
+        if (s[idx] === 0 || s[idx - stride] === 0) { v[idx] = 0; continue; }
+        const ux = 0.25 * (u0[idx - stride] + u0[idx - stride + 1] + u0[idx] + u0[idx + 1]);
+        const vy = v0[idx];
+        const [bx, by] = traceBackSafe(i + 0.5, j, dt * ux, dt * vy);
+        v[idx] = sampleField(v0, bx, by, 0.5, 0);
+      }
+    }
+    enforceSolidBoundaries();
+  }
+
+  function advectDensity(dt) {
+    dens0.set(dens);
+    for (let j = 1; j <= M; j++) {
+      const row = j * stride;
+      for (let i = 1; i <= N; i++) {
+        const idx = row + i;
+        if (s[idx] === 0) { dens[idx] = 0; continue; }
+        const ux = 0.5 * (u[idx] + u[idx + 1]);
+        const vy = 0.5 * (v[idx] + v[idx + stride]);
+        const [bx, by] = traceBackSafe(i + 0.5, j + 0.5, dt * ux, dt * vy);
+        dens[idx] = sampleDensityFluidOnly(dens0, bx, by);
+      }
+    }
+  }
+
+  // Zero-flux diffusion (respects solid obstacles)
+  function diffuseScalar(field, field0, rate, dt, iters) {
+    if (rate <= 0) return;
+    const a = dt * rate * 140;
+    field0.set(field);
+    for (let k = 0; k < iters; k++) {
+      for (let j = 1; j <= M; j++) {
+        const row = j * stride;
+        for (let i = 1; i <= N; i++) {
+          const idx = row + i;
+          if (s[idx] === 0) { field[idx] = 0; continue; }
+          const sx0 = s[idx - 1], sx1 = s[idx + 1];
+          const sy0 = s[idx - stride], sy1 = s[idx + stride];
+          const sumS = sx0 + sx1 + sy0 + sy1;
+          const nbr = sx0 * field[idx - 1] + sx1 * field[idx + 1] +
+                      sy0 * field[idx - stride] + sy1 * field[idx + stride];
+          field[idx] = (field0[idx] + a * nbr) / (1 + a * sumS);
+        }
+      }
+    }
+  }
+
+  function diffuseVelocity(rate, dt) {
+    if (rate <= 0) return;
+    const alpha = clamp(dt * rate * 80, 0, 0.24);
+    u0.set(u);
+    v0.set(v);
+    for (let j = 1; j <= M; j++) {
+      const row = j * stride;
+      for (let i = 1; i <= N; i++) {
+        const idx = row + i;
+        if (s[idx] !== 0 && s[idx - 1] !== 0) {
+          u[idx] = u0[idx] + alpha * (u0[idx - 1] + u0[idx + 1] + u0[idx - stride] + u0[idx + stride] - 4 * u0[idx]);
+        }
+        if (s[idx] !== 0 && s[idx - stride] !== 0) {
+          v[idx] = v0[idx] + alpha * (v0[idx - 1] + v0[idx + 1] + v0[idx - stride] + v0[idx + stride] - 4 * v0[idx]);
+        }
+      }
+    }
+    enforceSolidBoundaries();
+  }
+
+  // Vorticity confinement for crisp swirling wakes behind circles, triangles & walls
   function vorticityConfinement(dt) {
-    const eps = 6.3;
+    const eps = 2.6;
     for (let j = 1; j <= M; j++) {
+      const row = j * stride;
       for (let i = 1; i <= N; i++) {
-        const dudy = (u[IX(i, j+1)] - u[IX(i, j-1)]) * 0.5;
-        const dvdx = (v[IX(i+1, j)] - v[IX(i-1, j)]) * 0.5;
-        curlField[IX(i, j)] = dvdx - dudy;
+        const idx = row + i;
+        if (s[idx] === 0) { curlField[idx] = 0; continue; }
+        const uTop = 0.5 * (u[idx - stride] + u[idx - stride + 1]);
+        const uBot = 0.5 * (u[idx + stride] + u[idx + stride + 1]);
+        const vLft = 0.5 * (v[idx - 1] + v[idx - 1 + stride]);
+        const vRgt = 0.5 * (v[idx + 1] + v[idx + 1 + stride]);
+        curlField[idx] = (vRgt - vLft) * 0.5 - (uBot - uTop) * 0.5;
       }
     }
     for (let j = 2; j < M; j++) {
+      const row = j * stride;
       for (let i = 2; i < N; i++) {
-        if (obstacle[IX(i, j)]) continue;
-        let nx = (Math.abs(curlField[IX(i+1, j)]) - Math.abs(curlField[IX(i-1, j)])) * 0.5;
-        let ny = (Math.abs(curlField[IX(i, j+1)]) - Math.abs(curlField[IX(i, j-1)])) * 0.5;
-        const len = Math.sqrt(nx*nx + ny*ny) + 1e-5;
-        nx /= len; ny /= len;
-        const curl = curlField[IX(i, j)];
-        u[IX(i, j)] += eps * dt * ( ny * curl);
-        v[IX(i, j)] += eps * dt * (-nx * curl);
+        const idx = row + i;
+        // Only apply away from immediate solid faces to preserve watertight boundaries
+        if (s[idx] === 0 || s[idx - 1] === 0 || s[idx + 1] === 0 || s[idx - stride] === 0 || s[idx + stride] === 0) continue;
+        let nx = (Math.abs(curlField[idx + 1]) - Math.abs(curlField[idx - 1])) * 0.5;
+        let ny = (Math.abs(curlField[idx + stride]) - Math.abs(curlField[idx - stride])) * 0.5;
+        const len = Math.hypot(nx, ny) + 1e-5;
+        nx /= len;
+        ny /= len;
+        const c = curlField[idx];
+        const fx = eps * dt * (ny * c);
+        const fy = eps * dt * (-nx * c);
+        u[idx] += fx * 0.5;
+        u[idx + 1] += fx * 0.5;
+        v[idx] += fy * 0.5;
+        v[idx + stride] += fy * 0.5;
+      }
+    }
+  }
+
+  // Strong, focused directional blower jet + wind-tunnel smoke rake bands
+  function injectBlowers(dt) {
+    const jetSpeed = params.force * 28.0; // cells/sec: fast & punchy across full tunnel
+    for (const o of objects) {
+      if (o.type !== 'blower') continue;
+      const aabb = getWorldAABB(o);
+      const angle = ((o.angle || 0) % 360 + 360) % 360;
+
+      let dirX = 0, dirY = 0;
+      if (angle === 0)   dirX = 1;
+      if (angle === 90)  dirY = 1;
+      if (angle === 180) dirX = -1;
+      if (angle === 270) dirY = -1;
+
+      const x0 = clampi(Math.floor(aabb.x * N) + 1, 1, N);
+      const x1 = clampi(Math.ceil((aabb.x + aabb.w) * N), 1, N);
+      const y0 = clampi(Math.floor(aabb.y * M) + 1, 1, M);
+      const y1 = clampi(Math.ceil((aabb.y + aabb.h) * M), 1, M);
+
+      // Inject across the front half of the blower + 1 cell outlet for strong coherent jet
+      let ix0 = x0, ix1 = x1, iy0 = y0, iy1 = y1;
+      if (dirX === 1)  { ix0 = Math.max(1, Math.floor((x0 + x1) * 0.5)); ix1 = Math.min(N, x1 + 1); }
+      if (dirX === -1) { ix0 = Math.max(1, x0 - 1); ix1 = Math.min(N, Math.ceil((x0 + x1) * 0.5)); }
+      if (dirY === 1)  { iy0 = Math.max(1, Math.floor((y0 + y1) * 0.5)); iy1 = Math.min(M, y1 + 1); }
+      if (dirY === -1) { iy0 = Math.max(1, y0 - 1); iy1 = Math.min(M, Math.ceil((y0 + y1) * 0.5)); }
+
+      const spanLen = Math.max(1, dirX !== 0 ? (iy1 - iy0) : (ix1 - ix0));
+
+      for (let j = iy0; j <= iy1; j++) {
+        for (let i = ix0; i <= ix1; i++) {
+          const idx = IX(i, j);
+          if (s[idx] === 0) continue;
+
+          // Subtle parabolic nozzle profile + tiny ripple so vortices shed naturally
+          const pos = dirX !== 0 ? (j - iy0) / spanLen : (i - ix0) / spanLen;
+          const profile = 0.82 + 0.24 * Math.sin(pos * Math.PI);
+          const flutter = 1.0 + 0.03 * Math.sin(simTime * 14 + pos * 12);
+          const target = jetSpeed * profile * flutter;
+
+          if (dirX !== 0) {
+            if (s[idx - 1] !== 0) u[idx] = u[idx] * 0.15 + dirX * target * 0.85;
+            if (s[idx + 1] !== 0) u[idx + 1] = u[idx + 1] * 0.15 + dirX * target * 0.85;
+            // Straighten cross-flow inside the nozzle
+            v[idx] *= 0.45;
+            v[idx + stride] *= 0.45;
+          } else {
+            if (s[idx - stride] !== 0) v[idx] = v[idx] * 0.15 + dirY * target * 0.85;
+            if (s[idx + stride] !== 0) v[idx + stride] = v[idx + stride] * 0.15 + dirY * target * 0.85;
+            u[idx] *= 0.45;
+            u[idx + 1] *= 0.45;
+          }
+
+          // Smoke-rake banding makes flow lines & deflection super clear
+          const stripe = 0.80 + 0.20 * Math.pow(Math.sin(pos * Math.PI * 5), 2);
+          dens[idx] = Math.max(dens[idx], stripe);
+        }
       }
     }
   }
 
   function fluidStep(dt) {
-    [u0, u] = [u, u0]; [v0, v] = [v, v0];
-    if (params.visc > 0) {
-      diffuse(1, u, u0, params.visc, dt, 4);
-      diffuse(2, v, v0, params.visc, dt, 4);
-      project(u, v, u0, v0, 10);
-    }
-    [u0, u] = [u, u0]; [v0, v] = [v, v0];
-    advect(1, u, u0, u0, v0, dt);
-    advect(2, v, v0, u0, v0, dt);
-    project(u, v, u0, v0, 14);
-    
-    obstacleBounceSplash();
-    project(u, v, u0, v0, 6);
-    
+    simTime += dt;
+    injectBlowers(dt);
+    project(28);
     vorticityConfinement(dt);
+    if (params.visc > 0) diffuseVelocity(params.visc, dt);
+    advectVelocity(dt);
+    project(18);
 
-    [dens0, dens] = [dens, dens0];
-    if (params.diff > 0) diffuse(0, dens, dens0, params.diff, dt, 4);
-    [dens0, dens] = [dens, dens0];
-    advect(0, dens, dens0, u, v, dt);
-    bounceDensity();
+    if (params.diff > 0) diffuseScalar(dens, dens0, params.diff, dt, 4);
+    advectDensity(dt);
 
+    // Gentle decay so jet maintains strong reach across entire wind tunnel
     for (let k = 0; k < size; k++) {
-      dens[k] *= 0.9985;
-      u[k] *= 0.9995;
-      v[k] *= 0.9995;
+      dens[k] *= 0.9965;
+      u[k] *= 0.9992;
+      v[k] *= 0.9992;
     }
   }
 
-  // ===== 通用：获取物体旋转后的轴对齐包围盒 (AABB) =====
-  function getWorldAABB(o) {
-    const cx = o.x + o.w / 2;
-    const cy = o.y + o.h / 2;
-    const angle = (o.angle || 0) % 360;
-    if (angle === 0 || angle === 180) {
-      return { x: o.x, y: o.y, w: o.w, h: o.h, cx: cx, cy: cy };
-    } else {
-      const worldW = o.h;
-      const worldH = o.w;
-      return {
-        x: cx - worldW / 2,
-        y: cy - worldH / 2,
-        w: worldW,
-        h: worldH,
-        cx: cx,
-        cy: cy
-      };
-    }
-  }
-
-  /* ===== 障碍物栅格化：与渲染严格对齐 ===== */
-  function rasterizeObstacles() {
-    obstacle.fill(0);
-    for (const o of objects) {
-      if (o.type !== 'wall') continue;
-      const shape = o.shape || 'rect';
-      const aabb = getWorldAABB(o);
-      const angle = (o.angle || 0) % 360;
-
-      if (shape === 'rect') {
-        const gx0 = clampi(Math.ceil(aabb.x * N) + 1, 1, N);
-        const gy0 = clampi(Math.ceil(aabb.y * M) + 1, 1, M);
-        const gx1 = clampi(Math.floor((aabb.x + aabb.w) * N), 1, N);
-        const gy1 = clampi(Math.floor((aabb.y + aabb.h) * M), 1, M);
-        if (gx0 > gx1 || gy0 > gy1) continue;
-        for (let j = gy0; j <= gy1; j++) {
-          for (let i = gx0; i <= gx1; i++) obstacle[IX(i, j)] = 1;
-        }
-      } else if (shape === 'circle') {
-        const cx = (aabb.x + aabb.w/2) * N + 1;
-        const cy = (aabb.y + aabb.h/2) * M + 1;
-        const rx = Math.max(0.5, (aabb.w/2) * N);
-        const ry = Math.max(0.5, (aabb.h/2) * M);
-        const gx0 = clampi(Math.floor(aabb.x * N) + 1, 1, N);
-        const gy0 = clampi(Math.floor(aabb.y * M) + 1, 1, M);
-        const gx1 = clampi(Math.ceil((aabb.x + aabb.w) * N), 1, N);
-        const gy1 = clampi(Math.ceil((aabb.y + aabb.h) * M), 1, M);
-        for (let j = gy0; j <= gy1; j++) {
-          const dy = (j - cy) / ry;
-          const dy2 = dy * dy;
-          if (dy2 > 1) continue;
-          const dxMax = Math.sqrt(1 - dy2);
-          const rowLeft = Math.ceil(cx - dxMax * rx);
-          const rowRight = Math.floor(cx + dxMax * rx);
-          const clampedLeft = clampi(rowLeft, gx0, gx1);
-          const clampedRight = clampi(rowRight, gx0, gx1);
-          if (clampedLeft > clampedRight) continue;
-          for (let i = clampedLeft; i <= clampedRight; i++) obstacle[IX(i, j)] = 1;
-        }
-      } else if (shape === 'triangle') {
-        const left = aabb.x * N + 1;
-        const right = (aabb.x + aabb.w) * N + 1;
-        const top = aabb.y * M + 1;
-        const bottom = (aabb.y + aabb.h) * M + 1;
-        const cx = (left + right) / 2;
-        const cy = (top + bottom) / 2;
-        const gx0 = clampi(Math.floor(left), 1, N);
-        const gy0 = clampi(Math.floor(top), 1, M);
-        const gx1 = clampi(Math.ceil(right), 1, N);
-        const gy1 = clampi(Math.ceil(bottom), 1, M);
-        const height = Math.max(1, bottom - top);
-        const width = Math.max(1, right - left);
-
-        if (angle === 0) {
-          for (let j = gy0; j <= gy1; j++) {
-            const t = clampi((j - top) / height, 0, 1);
-            const halfW = t * (right - left) / 2;
-            const clampedLeft = clampi(Math.ceil(cx - halfW), gx0, gx1);
-            const clampedRight = clampi(Math.floor(cx + halfW), gx0, gx1);
-            if (clampedLeft > clampedRight) continue;
-            for (let i = clampedLeft; i <= clampedRight; i++) obstacle[IX(i, j)] = 1;
-          }
-        } else if (angle === 90) {
-          for (let i = gx0; i <= gx1; i++) {
-            const t = clampi((right - i) / width, 0, 1);
-            const halfH = t * (bottom - top) / 2;
-            const clampedTop = clampi(Math.ceil(cy - halfH), gy0, gy1);
-            const clampedBottom = clampi(Math.floor(cy + halfH), gy0, gy1);
-            if (clampedTop > clampedBottom) continue;
-            for (let j = clampedTop; j <= clampedBottom; j++) obstacle[IX(i, j)] = 1;
-          }
-        } else if (angle === 180) {
-          for (let j = gy0; j <= gy1; j++) {
-            const t = clampi((bottom - j) / height, 0, 1);
-            const halfW = t * (right - left) / 2;
-            const clampedLeft = clampi(Math.ceil(cx - halfW), gx0, gx1);
-            const clampedRight = clampi(Math.floor(cx + halfW), gx0, gx1);
-            if (clampedLeft > clampedRight) continue;
-            for (let i = clampedLeft; i <= clampedRight; i++) obstacle[IX(i, j)] = 1;
-          }
-        } else if (angle === 270) {
-          for (let i = gx0; i <= gx1; i++) {
-            const t = clampi((i - left) / width, 0, 1);
-            const halfH = t * (bottom - top) / 2;
-            const clampedTop = clampi(Math.ceil(cy - halfH), gy0, gy1);
-            const clampedBottom = clampi(Math.floor(cy + halfH), gy0, gy1);
-            if (clampedTop > clampedBottom) continue;
-            for (let j = clampedTop; j <= clampedBottom; j++) obstacle[IX(i, j)] = 1;
-          }
-        }
-      }
-    }
-  }
-
-  function injectBlowers(dt) {
-    for (const o of objects) {
-      if (o.type !== 'blower') continue;
-      const aabb = getWorldAABB(o);
-      const cx = aabb.cx * N + 1;
-      const cy = aabb.cy * M + 1;
-      const sizeCellsX = Math.max(2, Math.round(aabb.w * N));
-      const sizeCellsY = Math.max(2, Math.round(aabb.h * M));
-
-      let dirX = 0, dirY = 0;
-      if (o.angle === 0)   dirX = 1;
-      if (o.angle === 90)  dirY = 1;
-      if (o.angle === 180) dirX = -1;
-      if (o.angle === 270) dirY = -1;
-
-      const span = Math.max(2, Math.round((dirX !== 0 ? sizeCellsY : sizeCellsX)));
-      const forceFactor = 0.5;
-      const densityFactor = 0.55;
-
-      for (let s = 0; s < span; s++) {
-        let gx, gy;
-        if (dirX !== 0) {
-          gx = cx + dirX * (sizeCellsX / 2);
-          gy = cy - span/2 + s;
-        } else {
-          gx = cx - span/2 + s;
-          gy = cy + dirY * (sizeCellsY / 2);
-        }
-        gx = clampi(Math.round(gx), 1, N);
-        gy = clampi(Math.round(gy), 1, M);
-        if (obstacle[IX(gx, gy)]) continue;
-        const idx = IX(gx, gy);
-        u[idx] += dirX * params.force * forceFactor;
-        v[idx] += dirY * params.force * forceFactor;
-        dens[idx] = Math.min(1, dens[idx] + 3.2 * dt * 10 * densityFactor);
-      }
-    }
-  }
-
-  /* 流线粒子 */
-  const PARTICLE_COUNT = 300;
+  /* ===== 流线粒子 ===== */
+  const PARTICLE_COUNT = 380;
   let particles = [];
+
+  function respawnParticle(p) {
+    const blowers = objects.filter(o => o.type === 'blower');
+    if (blowers.length > 0 && Math.random() < 0.82) {
+      const b = blowers[Math.floor(Math.random() * blowers.length)];
+      const aabb = getWorldAABB(b);
+      p.x = 1 + (aabb.x + Math.random() * aabb.w) * N;
+      p.y = 1 + (aabb.y + Math.random() * aabb.h) * M;
+    } else {
+      p.x = 1 + Math.random() * N;
+      p.y = 1 + Math.random() * M;
+    }
+    p.px = p.x;
+    p.py = p.y;
+    p.life = 70 + Math.random() * 110;
+  }
+
   function initParticles() {
     particles = [];
     for (let k = 0; k < PARTICLE_COUNT; k++) {
-      particles.push({
-        x: Math.random() * N + 1,
-        y: Math.random() * M + 1,
-        life: Math.random() * 60
-      });
+      const p = { x: 1, y: 1, px: 1, py: 1, life: 0 };
+      respawnParticle(p);
+      p.life = Math.random() * 120;
+      particles.push(p);
     }
   }
   initParticles();
 
-  function sampleVel(gx, gy) {
-    const i = clampi(Math.floor(gx), 1, N), j = clampi(Math.floor(gy), 1, M);
-    return [u[IX(i, j)], v[IX(i, j)]];
-  }
-
   function stepParticles(dt) {
-    const SPEED_SCALE = 1.6;
     for (const p of particles) {
-      const [vu, vv] = sampleVel(p.x, p.y);
-      p.x += vu * dt * N * SPEED_SCALE;
-      p.y += vv * dt * M * SPEED_SCALE;
+      p.px = p.x;
+      p.py = p.y;
+      const vu = sampleField(u, p.x, p.y, 0, 0.5);
+      const vv = sampleField(v, p.x, p.y, 0.5, 0);
+      p.x += vu * dt;
+      p.y += vv * dt;
       p.life -= 1;
-      const gi = clampi(Math.floor(p.x), 1, N), gj = clampi(Math.floor(p.y), 1, M);
-      if (p.life <= 0 || p.x < 1 || p.x > N || p.y < 1 || p.y > M || obstacle[IX(gi, gj)]) {
-        p.x = 1 + Math.random() * 3;
-        p.y = 1 + Math.random() * (M - 2);
-        p.life = 90 + Math.random() * 90;
+
+      const gi = clampi(Math.floor(p.x), 0, N + 1);
+      const gj = clampi(Math.floor(p.y), 0, M + 1);
+      const speed = Math.hypot(vu, vv);
+      if (p.life <= 0 || p.x < 1 || p.x > N + 1 || p.y < 1 || p.y > M + 1 || s[IX(gi, gj)] === 0 || speed < 1.5) {
+        respawnParticle(p);
       }
     }
   }
@@ -661,33 +779,34 @@
     disableSmoothing(pctx);
 
     pctx.fillStyle = '#7c8494';
-    pctx.fillRect(0, 0, px*2, px);
+    pctx.fillRect(0, 0, px * 2, px);
     pctx.fillStyle = '#5c6373';
-    pctx.fillRect(px, 0, px, px-1);
+    pctx.fillRect(px, 0, px, px - 1);
     pctx.fillStyle = '#5c6373';
-    pctx.fillRect(0, px, px*2, px);
+    pctx.fillRect(0, px, px * 2, px);
     pctx.fillStyle = '#7c8494';
-    pctx.fillRect(px, px, px, px-1);
+    pctx.fillRect(px, px, px, px - 1);
 
     brickPattern = mctx.createPattern(patCanvas, 'repeat');
   }
 
   function renderGridToCache() {
-    gridCache.width = Math.round(W);
-    gridCache.height = Math.round(H);
+    gridCache.width = Math.max(1, Math.round(W));
+    gridCache.height = Math.max(1, Math.round(H));
     gridCtx.fillStyle = '#dfe3ea';
     gridCtx.fillRect(0, 0, W, H);
     const cell = 18;
     gridCtx.strokeStyle = '#c9cfdb';
     gridCtx.lineWidth = 1;
     gridCtx.beginPath();
-    for (let x = 0; x <= W; x += cell) { gridCtx.moveTo(x+0.5, 0); gridCtx.lineTo(x+0.5, H); }
-    for (let y = 0; y <= H; y += cell) { gridCtx.moveTo(0, y+0.5); gridCtx.lineTo(W, y+0.5); }
+    for (let x = 0; x <= W; x += cell) { gridCtx.moveTo(x + 0.5, 0); gridCtx.lineTo(x + 0.5, H); }
+    for (let y = 0; y <= H; y += cell) { gridCtx.moveTo(0, y + 0.5); gridCtx.lineTo(W, y + 0.5); }
     gridCtx.stroke();
   }
 
   function resizeCanvases() {
-    W = stage.clientWidth; H = stage.clientHeight;
+    W = stage.clientWidth;
+    H = stage.clientHeight;
     const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
 
     mainCanvas.width = Math.round(W * dpr);
@@ -697,7 +816,7 @@
     mctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     disableSmoothing(mctx);
 
-    SIM_M = clampi(Math.round(SIM_N * (H / Math.max(1, W))), 80, 200);
+    SIM_M = clampi(Math.round(SIM_N * (H / Math.max(1, W))), 80, 170);
     allocateFields();
     initParticles();
 
@@ -711,27 +830,48 @@
     rasterizeObstacles();
   }
 
-  function drawGridBackground() { mctx.drawImage(gridCache, 0, 0); }
+  function drawGridBackground() {
+    mctx.drawImage(gridCache, 0, 0);
+  }
 
+  // Vivid, high-contrast wind visualization (transparent idle air + energetic cyan/white jet cores)
   function renderFluidDensity() {
     const data = fluidImgData.data;
+    const speedNorm = 1.0 / Math.max(40, params.force * 26);
+
     for (let j = 1; j <= M; j++) {
+      const row = j * stride;
+      const pyOffset = (j - 1) * N;
       for (let i = 1; i <= N; i++) {
-        const idx = IX(i, j);
-        const dpix = ((j-1) * N + (i-1)) * 4;
-        if (obstacle[idx]) {
-          data[dpix] = 0; data[dpix+1] = 0; data[dpix+2] = 0; data[dpix+3] = 0;
+        const idx = row + i;
+        const dpix = (pyOffset + (i - 1)) * 4;
+        if (s[idx] === 0) {
+          data[dpix + 3] = 0;
           continue;
         }
-        const d = Math.min(1, dens[idx]);
-        const speed = Math.min(1, Math.hypot(u[idx], v[idx]) * 3);
-        const r = 20 + 60 * d + 190 * speed;
-        const g = 110 + 90 * d + 110 * speed;
-        const b = 210 + 45 * d;
-        data[dpix]   = clampi(r, 0, 255);
-        data[dpix+1] = clampi(g, 0, 255);
-        data[dpix+2] = clampi(b, 0, 255);
-        data[dpix+3] = clampi(Math.round(60 + 255 * Math.pow(d, 0.55)), 0, 255);
+        const d = clamp(dens[idx], 0, 1.2);
+        const ux = 0.5 * (u[idx] + u[idx + 1]);
+        const vy = 0.5 * (v[idx] + v[idx + stride]);
+        const spd = clamp(Math.hypot(ux, vy) * speedNorm, 0, 1.25);
+
+        // Combine smoke density and kinetic speed so fast airflow always reads powerfully
+        const energy = clamp(d * 0.85 + spd * 0.35, 0, 1);
+        if (energy < 0.015) {
+          data[dpix + 3] = 0;
+          continue;
+        }
+
+        // Deep aero-blue -> vibrant cyan -> bright white-cyan core at peak speed
+        const core = clamp((spd - 0.35) * 1.4, 0, 1);
+        const r = 18 + 62 * d + 175 * core * energy;
+        const g = 105 + 110 * d + 70 * core;
+        const b = 215 + 40 * d;
+        const a = clamp(Math.pow(energy, 0.65) * 245, 0, 245);
+
+        data[dpix]     = clampi(r, 0, 255);
+        data[dpix + 1] = clampi(g, 0, 255);
+        data[dpix + 2] = clampi(b, 0, 255);
+        data[dpix + 3] = Math.round(a);
       }
     }
     fctx.putImageData(fluidImgData, 0, 0);
@@ -740,91 +880,77 @@
   }
 
   function renderParticles() {
-    mctx.fillStyle = 'rgba(30,40,60,0.55)';
+    mctx.strokeStyle = 'rgba(20, 34, 58, 0.7)';
+    mctx.lineWidth = 1.5;
+    mctx.beginPath();
     for (const p of particles) {
-      const px = (p.x / N) * W, py = (p.y / M) * H;
-      mctx.fillRect(px-1, py-1, 2, 2);
+      const x1 = ((p.px - 1) / N) * W;
+      const y1 = ((p.py - 1) / M) * H;
+      const x2 = ((p.x - 1) / N) * W;
+      const y2 = ((p.y - 1) / M) * H;
+      if (Math.hypot(x2 - x1, y2 - y1) < 35) {
+        mctx.moveTo(x1, y1);
+        mctx.lineTo(x2, y2);
+      }
     }
+    mctx.stroke();
   }
 
-  function fracToPx(o) { return { x: o.x * W, y: o.y * H, w: o.w * W, h: o.h * H }; }
+  function fracToPx(o) {
+    return { x: o.x * W, y: o.y * H, w: o.w * W, h: o.h * H };
+  }
 
+  // Renders walls from the EXACT same grid mask as rasterizeObstacles()
   function drawWallSprite(o) {
-    const shape = o.shape || 'rect';
     const cellW = W / N;
     const cellH = H / M;
     const aabb = getWorldAABB(o);
-    let rows = [];
+    const gx0 = clampi(Math.floor(aabb.x * N) + 1, 1, N);
+    const gy0 = clampi(Math.floor(aabb.y * M) + 1, 1, M);
+    const gx1 = clampi(Math.ceil((aabb.x + aabb.w) * N), 1, N);
+    const gy1 = clampi(Math.ceil((aabb.y + aabb.h) * M), 1, M);
 
-    if (shape === 'rect') {
-      const gx0 = clampi(Math.ceil(aabb.x * N) + 1, 1, N);
-      const gy0 = clampi(Math.ceil(aabb.y * M) + 1, 1, M);
-      const gx1 = clampi(Math.floor((aabb.x + aabb.w) * N), 1, N);
-      const gy1 = clampi(Math.floor((aabb.y + aabb.h) * M), 1, M);
-      if (gx0 <= gx1 && gy0 <= gy1) {
-        for (let j = gy0; j <= gy1; j++) rows.push({ j, left: gx0, right: gx1 });
-      }
-    } else if (shape === 'circle') {
-      const cx = (aabb.x + aabb.w/2) * N + 1;
-      const cy = (aabb.y + aabb.h/2) * M + 1;
-      const rx = Math.max(0.5, (aabb.w/2) * N);
-      const ry = Math.max(0.5, (aabb.h/2) * M);
-      const gx0 = clampi(Math.floor(aabb.x * N) + 1, 1, N);
-      const gy0 = clampi(Math.floor(aabb.y * M) + 1, 1, M);
-      const gx1 = clampi(Math.ceil((aabb.x + aabb.w) * N), 1, N);
-      const gy1 = clampi(Math.ceil((aabb.y + aabb.h) * M), 1, M);
-      for (let j = gy0; j <= gy1; j++) {
-        const dy = (j - cy) / ry;
-        if (dy * dy > 1) continue;
-        const dxMax = Math.sqrt(1 - dy * dy);
-        rows.push({ j, left: Math.ceil(cx - dxMax * rx), right: Math.floor(cx + dxMax * rx) });
-      }
-    } else if (shape === 'triangle') {
-      const angle = (o.angle || 0) % 360;
-      const left = aabb.x * N + 1, right = (aabb.x + aabb.w) * N + 1;
-      const top = aabb.y * M + 1, bottom = (aabb.y + aabb.h) * M + 1;
-      const cx = (left + right) / 2, cy = (top + bottom) / 2;
-      const gx0 = clampi(Math.floor(left), 1, N), gy0 = clampi(Math.floor(top), 1, M);
-      const gx1 = clampi(Math.ceil(right), 1, N), gy1 = clampi(Math.ceil(bottom), 1, M);
-      const height = Math.max(1, bottom - top), width = Math.max(1, right - left);
+    for (let j = gy0; j <= gy1; j++) {
+      const ny = (j - 0.5) / M;
+      let runStart = -1;
+      for (let i = gx0; i <= gx1 + 1; i++) {
+        const inside = (i <= gx1) && isPointInWallShape(o, aabb, (i - 0.5) / N, ny);
+        if (inside && runStart === -1) {
+          runStart = i;
+        } else if (!inside && runStart !== -1) {
+          const sx = Math.floor((runStart - 1) * cellW);
+          const sy = Math.floor((j - 1) * cellH);
+          const ex = Math.ceil((i - 1) * cellW);
+          const ey = Math.ceil(j * cellH);
+          const sw = ex - sx;
+          const sh = ey - sy;
 
-      if (angle === 0 || angle === 180) {
-        for (let j = gy0; j <= gy1; j++) {
-          const t = clampi(angle === 0 ? (j - top) / height : (bottom - j) / height, 0, 1);
-          const halfW = t * (right - left) / 2;
-          rows.push({ j, left: Math.ceil(cx - halfW), right: Math.floor(cx + halfW) });
-        }
-      } else {
-        for (let i = gx0; i <= gx1; i++) {
-          const t = clampi(angle === 90 ? (right - i) / width : (i - left) / width, 0, 1);
-          const halfH = t * (bottom - top) / 2;
-          rows.push({ j: i, left: Math.ceil(cy - halfH), right: Math.floor(cy + halfH), isVertical: true });
+          mctx.fillStyle = '#6b7280';
+          mctx.fillRect(sx, sy, sw, sh);
+          if (brickPattern) {
+            mctx.fillStyle = brickPattern;
+            mctx.fillRect(sx, sy, sw, sh);
+          }
+          runStart = -1;
         }
       }
     }
 
-    for (const row of rows) {
-      let sx, sy, sw, sh;
-      if (row.isVertical) {
-        const colTop = clampi(row.left, 1, M);
-        const colBottom = clampi(row.right, 1, M);
-        if (colTop > colBottom) continue;
-        sx = (row.j - 1) * cellW;
-        sy = (colTop - 1) * cellH;
-        sw = cellW;
-        sh = (colBottom - colTop + 1) * cellH;
-      } else {
-        const clampedLeft = clampi(row.left, 1, N);
-        const clampedRight = clampi(row.right, 1, N);
-        if (clampedLeft > clampedRight) continue;
-        sx = (clampedLeft - 1) * cellW;
-        sy = (row.j - 1) * cellH;
-        sw = (clampedRight - clampedLeft + 1) * cellW;
-        sh = cellH;
+    // Crisp 1-cell border outline around obstacle silhouette
+    mctx.fillStyle = '#3b4252';
+    for (let j = gy0; j <= gy1; j++) {
+      const ny = (j - 0.5) / M;
+      for (let i = gx0; i <= gx1; i++) {
+        if (!isPointInWallShape(o, aabb, (i - 0.5) / N, ny)) continue;
+        const isEdge =
+          !isPointInWallShape(o, aabb, (i - 1.5) / N, ny) ||
+          !isPointInWallShape(o, aabb, (i + 0.5) / N, ny) ||
+          !isPointInWallShape(o, aabb, (i - 0.5) / N, (j - 1.5) / M) ||
+          !isPointInWallShape(o, aabb, (i - 0.5) / N, (j + 0.5) / M);
+        if (isEdge) {
+          mctx.fillRect(Math.floor((i - 1) * cellW), Math.floor((j - 1) * cellH), Math.ceil(cellW), Math.ceil(cellH));
+        }
       }
-      mctx.fillStyle = '#6b7280';
-      mctx.fillRect(sx, sy, sw, sh);
-      if (brickPattern) { mctx.fillStyle = brickPattern; mctx.fillRect(sx, sy, sw, sh); }
     }
 
     if (o.id === selectedId) drawSelectionHandles(aabb);
@@ -832,18 +958,38 @@
 
   function drawBlowerSprite(o) {
     const r = fracToPx(o);
-    const cx = r.x + r.w/2, cy = r.y + r.h/2;
+    const cx = r.x + r.w / 2;
+    const cy = r.y + r.h / 2;
     mctx.save();
     mctx.translate(cx, cy);
-    mctx.rotate(o.angle * Math.PI / 180);
-    mctx.fillStyle = '#3d4a63'; mctx.fillRect(-r.w/2, -r.h/2, r.w, r.h);
-    mctx.fillStyle = '#4f5f80'; mctx.fillRect(-r.w/2+3, -r.h/2+3, r.w-6, r.h-6);
+    mctx.rotate((o.angle || 0) * Math.PI / 180);
+
+    // Body
+    mctx.fillStyle = '#2d374b';
+    mctx.fillRect(-r.w / 2, -r.h / 2, r.w, r.h);
+    mctx.fillStyle = '#475572';
+    mctx.fillRect(-r.w / 2 + 3, -r.h / 2 + 3, r.w - 6, r.h - 6);
+
+    // Animated fan blades
+    const spin = paused ? 0 : simTime * params.force * 2.2;
+    mctx.save();
+    mctx.rotate(spin);
     mctx.fillStyle = '#f2a65a';
-    const bw = Math.max(2, r.w * 0.08);
-    mctx.fillRect(-bw/2, -r.h/2+6, bw, r.h-12);
-    mctx.fillRect(-r.w/2+6, -bw/2, r.w-12, bw);
-    mctx.fillStyle = '#fff';
-    mctx.beginPath(); mctx.moveTo(r.w/2-2, 0); mctx.lineTo(r.w/2-10, -7); mctx.lineTo(r.w/2-10, 7); mctx.closePath(); mctx.fill();
+    const bw = Math.max(2, Math.min(r.w, r.h) * 0.12);
+    const bladeLen = Math.max(6, Math.min(r.w, r.h) * 0.65);
+    mctx.fillRect(-bw / 2, -bladeLen / 2, bw, bladeLen);
+    mctx.fillRect(-bladeLen / 2, -bw / 2, bladeLen, bw);
+    mctx.restore();
+
+    // Direction arrow
+    mctx.fillStyle = '#ffffff';
+    mctx.beginPath();
+    mctx.moveTo(r.w / 2 - 2, 0);
+    mctx.lineTo(r.w / 2 - 11, -7);
+    mctx.lineTo(r.w / 2 - 11, 7);
+    mctx.closePath();
+    mctx.fill();
+
     mctx.restore();
     if (o.id === selectedId) drawSelectionHandles(getWorldAABB(o));
   }
@@ -854,7 +1000,10 @@
     mctx.lineWidth = 2;
     mctx.strokeRect(r.x, r.y, r.w, r.h);
     mctx.fillStyle = '#5ad1d6';
-    mctx.fillRect(r.x + r.w - 10, r.y + r.h - 10, 16, 16);
+    mctx.fillRect(r.x + r.w - 8, r.y + r.h - 8, 16, 16);
+    mctx.strokeStyle = '#1b1f2a';
+    mctx.lineWidth = 1.5;
+    mctx.strokeRect(r.x + r.w - 8, r.y + r.h - 8, 16, 16);
   }
 
   function render() {
@@ -868,331 +1017,372 @@
     }
     if (showStreamlines) renderParticles();
 
-    // 绘制 UI 拖拽辅助线
     if (pointerDownInfo && pointerDownInfo.action === 'drawNew') {
-       mctx.strokeStyle = '#f2a65a'; mctx.lineWidth = 2; mctx.setLineDash([4,4]);
-       const r = pointerDownInfo.tempAABB;
-       mctx.strokeRect(r.x * W, r.y * H, r.w * W, r.h * H);
-       mctx.setLineDash([]);
+      mctx.strokeStyle = '#f2a65a';
+      mctx.lineWidth = 2;
+      mctx.setLineDash([4, 4]);
+      const r = pointerDownInfo.tempAABB;
+      mctx.strokeRect(r.x * W, r.y * H, r.w * W, r.h * H);
+      mctx.setLineDash([]);
     }
     document.getElementById('objCount').innerText = objects.length;
   }
 
-  // ===== 交互逻辑 =====
+  /* ===== 交互逻辑 ===== */
   function getPointer(e) {
     const rect = mainCanvas.getBoundingClientRect();
     return {
-      x: (e.clientX - rect.left) / rect.width,
-      y: (e.clientY - rect.top) / rect.height
+      x: clamp((e.clientX - rect.left) / Math.max(1, rect.width), 0, 1),
+      y: clamp((e.clientY - rect.top) / Math.max(1, rect.height), 0, 1),
+      px: e.clientX - rect.left,
+      py: e.clientY - rect.top
     };
   }
 
-  function hitTest(x, y) {
+  function hitTest(nx, ny) {
     for (let i = objects.length - 1; i >= 0; i--) {
-      const aabb = getWorldAABB(objects[i]);
-      if (x >= aabb.x && x <= aabb.x + aabb.w && y >= aabb.y && y <= aabb.y + aabb.h) return objects[i];
+      if (isPointInObject(objects[i], nx, ny)) return objects[i];
     }
     return null;
   }
 
-  function hitResize(x, y, o) {
+  function isOnResizeHandle(o, px, py) {
     const aabb = getWorldAABB(o);
-    const hw = 18 / W, hh = 18 / H;
-    return (x >= aabb.x + aabb.w - hw && x <= aabb.x + aabb.w && y >= aabb.y + aabb.h - hh && y <= aabb.y + aabb.h);
+    const hx = (aabb.x + aabb.w) * W;
+    const hy = (aabb.y + aabb.h) * H;
+    return Math.abs(px - hx) <= 14 && Math.abs(py - hy) <= 14;
   }
 
-  // 默认尺寸（翻倍）
-  const DEFAULT_WALL_W = 0.06, DEFAULT_WALL_H = 0.32;
-  const DEFAULT_BLOWER_W = 0.14, DEFAULT_BLOWER_H = 0.14;
+  function deleteObjectById(id) {
+    const before = objects.length;
+    objects = objects.filter(o => o.id !== id);
+    if (selectedId === id) selectedId = null;
+    if (objects.length !== before) rasterizeObstacles();
+  }
 
-  mainCanvas.addEventListener('pointerdown', (e) => {
-    mainCanvas.setPointerCapture(e.pointerId);
-    const p = getPointer(e);
-
-    if (currentTool === 'delete') {
-      const target = hitTest(p.x, p.y);
-      if (target) {
-        objects = objects.filter(o => o.id !== target.id);
-        selectedId = null;
-        rasterizeObstacles();
-      }
-      return;
-    }
-
-    if (currentTool.startsWith('wall')) {
-      pointerDownInfo = {
-        action: 'drawNew',
-        shape: currentTool === 'wall' ? 'rect' : (currentTool === 'wall-tri' ? 'triangle' : 'circle'),
-        startX: p.x, startY: p.y,
-        tempAABB: { x: p.x, y: p.y, w: 0, h: 0 }
-      };
-      return;
-    }
-
-    if (currentTool === 'blower') {
-      // 点击放置鼓风机，居中放置，边界钳制
-      const bx = clampi(p.x - DEFAULT_BLOWER_W/2, 0, 1 - DEFAULT_BLOWER_W);
-      const by = clampi(p.y - DEFAULT_BLOWER_H/2, 0, 1 - DEFAULT_BLOWER_H);
-      const o = {
-        id: nextId++, type: 'blower',
-        x: bx, y: by,
-        w: DEFAULT_BLOWER_W, h: DEFAULT_BLOWER_H, angle: 0
-      };
-      objects.push(o);
-      selectedId = o.id;
-      rasterizeObstacles();
-      return;
-    }
-
-    // 选择工具
-    const target = hitTest(p.x, p.y);
-    if (target) {
-      selectedId = target.id;
-      if (hitResize(p.x, p.y, target)) {
-        const aabb = getWorldAABB(target);
-        pointerDownInfo = {
-          action: 'resize', obj: target,
-          aabbX: aabb.x, aabbY: aabb.y,
-          origW: target.w, origH: target.h
-        };
-      } else {
-        pointerDownInfo = {
-          action: 'move', obj: target,
-          offX: p.x - target.x, offY: p.y - target.y
-        };
-        // 长按删除
-        if (e.pointerType === 'touch') {
-          longPressTimer = setTimeout(() => {
-            objects = objects.filter(o => o.id !== target.id);
-            selectedId = null;
-            pointerDownInfo = null;
-            rasterizeObstacles();
-          }, 550);
-        }
-      }
-    } else {
-      selectedId = null;
-    }
-  });
-
-  window.addEventListener('pointermove', (e) => {
-    if (!pointerDownInfo) return;
-    const p = getPointer(e);
-
-    // 移动时取消长按
+  function cancelLongPress() {
     if (longPressTimer) {
       clearTimeout(longPressTimer);
       longPressTimer = null;
     }
+  }
 
-    if (pointerDownInfo.action === 'drawNew') {
-      const tw = p.x - pointerDownInfo.startX;
-      const th = p.y - pointerDownInfo.startY;
-      pointerDownInfo.tempAABB = { 
-        x: tw < 0 ? p.x : pointerDownInfo.startX, 
-        y: th < 0 ? p.y : pointerDownInfo.startY, 
-        w: Math.abs(tw), 
-        h: Math.abs(th) 
+  mainCanvas.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    const ptr = getPointer(e);
+    const hit = hitTest(ptr.x, ptr.y);
+    if (hit) deleteObjectById(hit.id);
+  });
+
+  mainCanvas.addEventListener('pointerdown', (e) => {
+    if (e.button === 2) return; // handled by contextmenu
+    e.preventDefault();
+    mainCanvas.setPointerCapture(e.pointerId);
+    const ptr = getPointer(e);
+    cancelLongPress();
+
+    if (currentTool === 'delete') {
+      const hit = hitTest(ptr.x, ptr.y);
+      if (hit) deleteObjectById(hit.id);
+      return;
+    }
+
+    if (currentTool === 'select') {
+      // Check resize handle of currently selected object first
+      if (selectedId !== null) {
+        const sel = objects.find(o => o.id === selectedId);
+        if (sel && isOnResizeHandle(sel, ptr.px, ptr.py)) {
+          pointerDownInfo = {
+            action: 'resize',
+            obj: sel,
+            startAABB: getWorldAABB(sel),
+            startPtr: ptr
+          };
+          return;
+        }
+      }
+
+      const hit = hitTest(ptr.x, ptr.y);
+      if (hit) {
+        const now = performance.now();
+        if (lastTapId === hit.id && (now - lastTapTime) < DOUBLE_TAP_DELAY) {
+          // Double-click / double-tap rotates 90 degrees
+          hit.angle = ((hit.angle || 0) + 90) % 360;
+          lastTapTime = 0;
+          lastTapId = null;
+          selectedId = hit.id;
+          rasterizeObstacles();
+          return;
+        }
+        lastTapTime = now;
+        lastTapId = hit.id;
+        selectedId = hit.id;
+
+        pointerDownInfo = {
+          action: 'move',
+          obj: hit,
+          startX: hit.x,
+          startY: hit.y,
+          startPtr: ptr,
+          moved: false
+        };
+
+        // Long press deletes object if pointer doesn't move
+        longPressTimer = setTimeout(() => {
+          if (pointerDownInfo && !pointerDownInfo.moved) {
+            deleteObjectById(hit.id);
+            pointerDownInfo = null;
+          }
+        }, 550);
+      } else {
+        selectedId = null;
+        pointerDownInfo = null;
+      }
+      return;
+    }
+
+    // Creating a new wall or blower
+    if (currentTool === 'blower') {
+      const defaultW = Math.min(0.08, 56 / Math.max(1, W));
+      const defaultH = Math.min(0.11, 56 / Math.max(1, H));
+      const obj = {
+        id: nextId++,
+        type: 'blower',
+        x: clamp(ptr.x - defaultW / 2, 0, 1 - defaultW),
+        y: clamp(ptr.y - defaultH / 2, 0, 1 - defaultH),
+        w: defaultW,
+        h: defaultH,
+        angle: 0
       };
-    } else if (pointerDownInfo.action === 'move') {
+      objects.push(obj);
+      selectedId = obj.id;
+      return;
+    }
+
+    // Drag to draw wall shapes
+    pointerDownInfo = {
+      action: 'drawNew',
+      tool: currentTool,
+      startPtr: ptr,
+      tempAABB: { x: ptr.x, y: ptr.y, w: 0, h: 0 }
+    };
+  });
+
+  mainCanvas.addEventListener('pointermove', (e) => {
+    if (!pointerDownInfo) return;
+    const ptr = getPointer(e);
+
+    if (pointerDownInfo.action === 'move') {
+      const dx = ptr.x - pointerDownInfo.startPtr.x;
+      const dy = ptr.y - pointerDownInfo.startPtr.y;
+      if (Math.hypot(dx * W, dy * H) > 5) {
+        pointerDownInfo.moved = true;
+        cancelLongPress();
+      }
       const o = pointerDownInfo.obj;
-      o.x = clampi(p.x - pointerDownInfo.offX, 0, 1 - o.w);
-      o.y = clampi(p.y - pointerDownInfo.offY, 0, 1 - o.h);
-      rasterizeObstacles();
+      o.x = clamp(pointerDownInfo.startX + dx, -0.05, 1 - o.w + 0.05);
+      o.y = clamp(pointerDownInfo.startY + dy, -0.05, 1 - o.h + 0.05);
+      if (o.type === 'wall') rasterizeObstacles();
     } else if (pointerDownInfo.action === 'resize') {
       const o = pointerDownInfo.obj;
-      const newAabbW = Math.max(0.04, p.x - pointerDownInfo.aabbX);
-      const newAabbH = Math.max(0.04, p.y - pointerDownInfo.aabbY);
-      const angle = (o.angle || 0) % 360;
+      const start = pointerDownInfo.startAABB;
+      const minW = Math.max(0.025, 20 / Math.max(1, W));
+      const minH = Math.max(0.025, 20 / Math.max(1, H));
+      const newWorldW = Math.max(minW, ptr.x - start.x);
+      const newWorldH = Math.max(minH, ptr.y - start.y);
+      const angle = ((o.angle || 0) % 360 + 360) % 360;
 
       if (angle === 0 || angle === 180) {
-        o.w = newAabbW;
-        o.h = newAabbH;
-        o.x = pointerDownInfo.aabbX;
-        o.y = pointerDownInfo.aabbY;
+        o.w = newWorldW;
+        o.h = newWorldH;
+        o.x = start.x;
+        o.y = start.y;
       } else {
-        o.w = newAabbH;
-        o.h = newAabbW;
-        const cx = pointerDownInfo.aabbX + newAabbW / 2;
-        const cy = pointerDownInfo.aabbY + newAabbH / 2;
+        const cx = start.x + newWorldW / 2;
+        const cy = start.y + newWorldH / 2;
+        o.w = newWorldH;
+        o.h = newWorldW;
         o.x = cx - o.w / 2;
         o.y = cy - o.h / 2;
       }
-      rasterizeObstacles();
+      if (o.type === 'wall') rasterizeObstacles();
+    } else if (pointerDownInfo.action === 'drawNew') {
+      const sx = pointerDownInfo.startPtr.x;
+      const sy = pointerDownInfo.startPtr.y;
+      pointerDownInfo.tempAABB = {
+        x: Math.min(sx, ptr.x),
+        y: Math.min(sy, ptr.y),
+        w: Math.abs(ptr.x - sx),
+        h: Math.abs(ptr.y - sy)
+      };
     }
   });
 
-  window.addEventListener('pointerup', (e) => {
-    if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
+  function finishPointer() {
+    cancelLongPress();
+    if (!pointerDownInfo) return;
 
-    // 双击旋转判定（抬起时判定，避免拖拽误触）
-    if (pointerDownInfo && pointerDownInfo.action !== 'drawNew') {
-      const p = getPointer(e);
-      const target = hitTest(p.x, p.y);
-      if (target && !pointerDownInfo.moved) {
-        const now = performance.now();
-        if (now - lastTapTime < DOUBLE_TAP_DELAY && lastTapId === target.id) {
-          target.angle = ((target.angle || 0) + 90) % 360;
-          rasterizeObstacles();
-          lastTapTime = 0;
-          lastTapId = null;
-        } else {
-          lastTapTime = now;
-          lastTapId = target.id;
-        }
-      }
-    }
+    if (pointerDownInfo.action === 'drawNew') {
+      const r = pointerDownInfo.tempAABB;
+      const minW = Math.max(0.04, 32 / Math.max(1, W));
+      const minH = Math.max(0.05, 32 / Math.max(1, H));
+      const w = r.w < 0.015 ? minW * 1.5 : Math.max(minW, r.w);
+      const h = r.h < 0.015 ? minH * 1.5 : Math.max(minH, r.h);
+      const x = r.w < 0.015 ? clamp(r.x - w / 2, 0, 1 - w) : r.x;
+      const y = r.h < 0.015 ? clamp(r.y - h / 2, 0, 1 - h) : r.y;
 
-    // 绘制结束，创建墙体
-    if (pointerDownInfo && pointerDownInfo.action === 'drawNew') {
-      let { x, y, w, h } = pointerDownInfo.tempAABB;
-      // 尺寸过小则使用默认尺寸
-      if (w < 0.02 && h < 0.02) {
-        w = DEFAULT_WALL_W;
-        h = DEFAULT_WALL_H;
-        x = clampi(x - w/2, 0, 1 - w);
-        y = clampi(y - h/2, 0, 1 - h);
-      }
-      x = clampi(x, 0, 1 - w);
-      y = clampi(y, 0, 1 - h);
-
-      const o = {
+      const shapeMap = { wall: 'rect', 'wall-tri': 'triangle', 'wall-circle': 'circle' };
+      const obj = {
         id: nextId++,
         type: 'wall',
-        shape: pointerDownInfo.shape,
-        angle: 0,
-        x: x, y: y, w: w, h: h
+        shape: shapeMap[pointerDownInfo.tool] || 'rect',
+        x, y, w, h,
+        angle: 0
       };
-      objects.push(o);
-      selectedId = o.id;
+      objects.push(obj);
+      selectedId = obj.id;
       rasterizeObstacles();
     }
-
     pointerDownInfo = null;
-  });
+  }
 
-  mainCanvas.addEventListener('pointercancel', () => {
-    pointerDownInfo = null;
-    if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
-  });
+  mainCanvas.addEventListener('pointerup', finishPointer);
+  mainCanvas.addEventListener('pointercancel', finishPointer);
 
-  mainCanvas.addEventListener('contextmenu', e => {
-    e.preventDefault();
-    const p = getPointer(e);
-    const hit = hitTest(p.x, p.y);
-    if (hit) {
-      objects = objects.filter(o => o.id !== hit.id);
-      selectedId = null;
-      rasterizeObstacles();
-    }
-  });
+  /* ===== 工具栏绑定与像素图标绘制 ===== */
+  function drawToolIcons() {
+    document.querySelectorAll('canvas[data-icon]').forEach(c => {
+      const ctx = c.getContext('2d');
+      disableSmoothing(ctx);
+      ctx.clearRect(0, 0, 16, 16);
+      const icon = c.dataset.icon;
+      ctx.fillStyle = '#eef1f7';
 
-  // ===== UI 控制 =====
+      if (icon === 'select') {
+        ctx.fillRect(4, 2, 2, 10);
+        ctx.fillRect(6, 4, 2, 7);
+        ctx.fillRect(8, 6, 2, 5);
+        ctx.fillRect(10, 8, 2, 2);
+        ctx.fillRect(7, 11, 2, 3);
+      } else if (icon === 'wall') {
+        ctx.fillStyle = '#a9b0c3';
+        ctx.fillRect(2, 3, 12, 10);
+        ctx.fillStyle = '#343b4f';
+        ctx.fillRect(2, 7, 12, 1);
+        ctx.fillRect(7, 3, 1, 4);
+        ctx.fillRect(10, 8, 1, 5);
+      } else if (icon === 'wall-tri') {
+        ctx.fillStyle = '#a9b0c3';
+        for (let r = 0; r < 10; r++) {
+          const half = Math.floor(r * 0.6) + 1;
+          ctx.fillRect(8 - half, 3 + r, half * 2, 1);
+        }
+      } else if (icon === 'wall-circle') {
+        ctx.fillStyle = '#a9b0c3';
+        for (let y = 2; y <= 13; y++) {
+          for (let x = 2; x <= 13; x++) {
+            const dx = x - 7.5, dy = y - 7.5;
+            if (dx * dx + dy * dy <= 28) ctx.fillRect(x, y, 1, 1);
+          }
+        }
+      } else if (icon === 'blower') {
+        ctx.fillStyle = '#6c7ca0';
+        ctx.fillRect(2, 3, 10, 10);
+        ctx.fillStyle = '#f2a65a';
+        ctx.fillRect(6, 5, 2, 6);
+        ctx.fillRect(4, 7, 6, 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(12, 6, 2, 4);
+        ctx.fillRect(14, 7, 1, 2);
+      } else if (icon === 'delete') {
+        ctx.fillStyle = '#e8637a';
+        for (let i = 3; i <= 12; i++) {
+          ctx.fillRect(i, i, 2, 2);
+          ctx.fillRect(15 - i, i, 2, 2);
+        }
+      }
+    });
+  }
+  drawToolIcons();
+
   document.querySelectorAll('button.tool').forEach(btn => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('button.tool').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
       currentTool = btn.dataset.tool;
-      document.getElementById('toolName').innerText = btn.querySelector('.lbl').innerText;
-      selectedId = null;
+      document.getElementById('toolName').textContent = TOOL_NAMES[currentTool] || currentTool;
     });
+  });
+
+  document.getElementById('playPause').addEventListener('click', (e) => {
+    paused = !paused;
+    e.currentTarget.textContent = paused ? '▶' : '⏸';
   });
 
   document.getElementById('clearBtn').addEventListener('click', () => {
     objects = [];
     selectedId = null;
-    dens.fill(0); u.fill(0); v.fill(0); u0.fill(0); v0.fill(0);
+    u.fill(0); v.fill(0); dens.fill(0);
     rasterizeObstacles();
   });
 
-  document.getElementById('playPause').addEventListener('click', (e) => {
-    paused = !paused;
-    e.target.innerText = paused ? '▶' : '⏸';
+  document.getElementById('forceSlider').addEventListener('input', (e) => {
+    params.force = parseFloat(e.target.value);
+    document.getElementById('forceVal').textContent = params.force.toFixed(1);
   });
 
-  ['force', 'diff', 'visc'].forEach(id => {
-    const el = document.getElementById(id + 'Slider');
-    const val = document.getElementById(id + 'Val');
-    el.addEventListener('input', e => {
-      let v = parseFloat(e.target.value);
-      if (id === 'diff' || id === 'visc') v *= 0.001;
-      params[id] = v;
-      val.innerText = v.toFixed(id==='force'?1:4);
-    });
+  document.getElementById('diffSlider').addEventListener('input', (e) => {
+    params.diff = parseInt(e.target.value, 10) * 0.001;
+    document.getElementById('diffVal').textContent = params.diff.toFixed(3);
   });
 
-  document.getElementById('streamToggle').addEventListener('change', e => {
+  document.getElementById('viscSlider').addEventListener('input', (e) => {
+    params.visc = parseInt(e.target.value, 10) * 0.001;
+    document.getElementById('viscVal').textContent = params.visc.toFixed(3);
+  });
+
+  document.getElementById('streamToggle').addEventListener('change', (e) => {
     showStreamlines = e.target.checked;
   });
 
-  // 主循环
+  // Starter demo scene (Blower + Circle + Triangle + Rect)
+  function loadStarterScene() {
+    objects = [
+      { id: nextId++, type: 'blower', x: 0.05, y: 0.42, w: 0.06, h: 0.14, angle: 0 },
+      { id: nextId++, type: 'wall', shape: 'circle', x: 0.34, y: 0.37, w: 0.12, h: 0.22, angle: 0 },
+      { id: nextId++, type: 'wall', shape: 'triangle', x: 0.62, y: 0.28, w: 0.12, h: 0.22, angle: 270 },
+      { id: nextId++, type: 'wall', shape: 'rect', x: 0.65, y: 0.64, w: 0.14, h: 0.14, angle: 0 }
+    ];
+    rasterizeObstacles();
+  }
+
+  /* ===== 主循环 ===== */
+  window.addEventListener('resize', resizeCanvases);
+  resizeCanvases();
+  loadStarterScene();
+
   let lastTime = performance.now();
-  function mainLoop(now) {
-    const dt = Math.min(0.04, (now - lastTime) / 1000);
+  function loop(now) {
+    const dt = Math.min(0.025, Math.max(0.004, (now - lastTime) / 1000));
     lastTime = now;
+
     if (!paused) {
-      injectBlowers(dt);
-      fluidStep(0.016);
-      if (showStreamlines) stepParticles(0.016);
+      fluidStep(dt);
+      if (showStreamlines) stepParticles(dt);
     }
-    
     render();
-    // 计算 FPS
+
     fpsFrames++;
-    if (now - fpsLastTime >= 1000) {
-      document.getElementById('fpsVal').innerText = fpsFrames;
+    if (now - fpsLastTime >= 500) {
+      fps = Math.round((fpsFrames * 1000) / (now - fpsLastTime));
+      fpsValLabel.textContent = fps;
       fpsFrames = 0;
       fpsLastTime = now;
     }
-    requestAnimationFrame(mainLoop);
+
+    requestAnimationFrame(loop);
   }
-
-  // 绘制工具栏图标
-  document.querySelectorAll('canvas[data-icon]').forEach(c => {
-    const ctx = c.getContext('2d');
-    disableSmoothing(ctx);
-    ctx.clearRect(0, 0, 16, 16);
-    ctx.fillStyle = '#eef1f7';
-    const type = c.dataset.icon;
-    if(type==='select'){
-      ctx.beginPath();
-      ctx.moveTo(3,2); ctx.lineTo(13,9); ctx.lineTo(9,10); ctx.lineTo(11,14); ctx.lineTo(9,15); ctx.lineTo(7,11); ctx.lineTo(3,13);
-      ctx.closePath(); ctx.fill();
-    }
-    if(type==='wall'){
-      ctx.fillRect(1,3,7,4); ctx.fillRect(9,3,6,4);
-      ctx.fillRect(1,8,4,4); ctx.fillRect(6,8,9,4);
-      ctx.strokeStyle = 'rgba(0,0,0,0.4)'; ctx.strokeRect(1,3,14,9);
-    }
-    if(type==='wall-tri'){
-      ctx.beginPath(); ctx.moveTo(8,2); ctx.lineTo(14,13); ctx.lineTo(2,13); ctx.closePath(); ctx.fill();
-      ctx.strokeStyle = 'rgba(0,0,0,0.4)'; ctx.stroke();
-    }
-    if(type==='wall-circle'){
-      ctx.beginPath(); ctx.arc(8,8,6,0,Math.PI*2); ctx.fill();
-      ctx.strokeStyle = 'rgba(0,0,0,0.4)'; ctx.stroke();
-    }
-    if(type==='blower'){
-      ctx.fillStyle = '#5ad1d6'; ctx.fillRect(2,2,12,12);
-      ctx.fillStyle = '#2b3142'; ctx.fillRect(4,4,8,8);
-      ctx.fillStyle = '#f2a65a'; ctx.fillRect(7,3,2,10); ctx.fillRect(3,7,10,2);
-    }
-    if(type==='delete'){
-      ctx.strokeStyle='#e8637a'; ctx.lineWidth=2;
-      ctx.beginPath(); ctx.moveTo(3,3); ctx.lineTo(13,13); ctx.moveTo(13,3); ctx.lineTo(3,13); ctx.stroke();
-    }
-  });
-
-  // 初始化
-  window.addEventListener('resize', resizeCanvases);
-  resizeCanvases();
-
-  // 初始场景
-  objects.push({ id: nextId++, type: 'blower', x: 0.05, y: 0.43, w: 0.14, h: 0.14, angle: 0 });
-  objects.push({ id: nextId++, type: 'wall', shape: 'rect', x: 0.45, y: 0.34, w: 0.06, h: 0.32, angle: 0 });
-  rasterizeObstacles();
-
-  requestAnimationFrame(mainLoop);
+  requestAnimationFrame(loop);
 })();
 </script>
 </body>
