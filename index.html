@@ -76,6 +76,18 @@
     .ctrl input[type=range] { width: 90px; accent-color: var(--accent-2); }
     .ctrl .val { color: var(--accent); font-weight: bold; }
     .chk { display: flex; align-items: center; gap: 4px; font-size: 10px; color: var(--text-dim); padding-bottom: 14px; }
+    #undoBtn {
+      -webkit-appearance: none; appearance: none;
+      height: 44px; padding: 0 10px; background: var(--panel-2); border: 2px solid var(--line);
+      color: var(--text); font-weight: bold; cursor: pointer; font-size: 11px;
+      box-shadow: inset -2px -2px 0 rgba(0,0,0,0.35), inset 2px 2px 0 rgba(255,255,255,0.06);
+      font-family: inherit;
+    }
+    #undoBtn:active:not(:disabled) { transform: translateY(1px); }
+    #undoBtn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
     #playPause {
       -webkit-appearance: none; appearance: none;
       width: 44px; height: 44px; background: var(--panel-2); border: 2px solid var(--line);
@@ -87,6 +99,7 @@
       -webkit-appearance: none; appearance: none;
       height: 44px; padding: 0 10px; background: var(--danger); border: 2px solid #a83b4d;
       color: #fff; font-weight: bold; cursor: pointer; font-size: 11px;
+      font-family: inherit;
     }
     #status {
       margin-left: auto; font-size: 10px; color: var(--text-dim); text-align: right; line-height: 1.5;
@@ -161,6 +174,7 @@
       </button>
     </div>
     <div class="sep"></div>
+    <button id="undoBtn" title="返回上一步 (Ctrl+Z / Cmd+Z)" disabled>↶ 返回</button>
     <button id="clearBtn" title="清空画布">清空 CLEAR</button>
     <button id="playPause" title="暂停/继续模拟">⏸</button>
     <div class="sep"></div>
@@ -184,8 +198,8 @@
   <div id="stage">
     <canvas id="fluidCanvas"></canvas>
     <canvas id="mainCanvas"></canvas>
-    <div id="topHint">双击物体旋转方向 · 拖拽右下角缩放 · 长按/右键删除</div>
-    <div id="hint">拖拽放置墙体和鼓风机，位置完全自由（非网格吸附）。调高粘度可增强流体贴壁缠绕与尾流回卷效果；双击物体切换朝向，右键/长按删除。</div>
+    <div id="topHint">双击物体旋转方向 · 拖拽右下角缩放 · 长按/右键删除 · Ctrl+Z 返回上一步</div>
+    <div id="hint">拖拽放置墙体和鼓风机，位置完全自由（非网格吸附）。调高粘度可增强流体贴壁缠绕与尾流回卷效果；支持「返回」按钮或 Ctrl+Z 撤销操作。</div>
     <div id="errorLog"></div>
   </div>
 </div>
@@ -206,6 +220,7 @@
   const stage = document.getElementById('stage');
   const fluidCanvas = document.getElementById('fluidCanvas');
   const mainCanvas = document.getElementById('mainCanvas');
+  const undoBtn = document.getElementById('undoBtn');
   const fctx = fluidCanvas.getContext('2d');
   const mctx = mainCanvas.getContext('2d', { alpha: false });
 
@@ -233,6 +248,38 @@
   let longPressTimer = null;
   let showStreamlines = false;
   let simTime = 0;
+
+  // ===== 返回上一步（撤销历史栈）=====
+  const MAX_HISTORY = 50;
+  let undoStack = [];
+
+  function snapshotObjects() {
+    return objects.map(o => ({ ...o }));
+  }
+
+  function updateUndoButton() {
+    undoBtn.disabled = undoStack.length === 0;
+  }
+
+  function pushHistory(snapshot) {
+    undoStack.push(snapshot || snapshotObjects());
+    if (undoStack.length > MAX_HISTORY) {
+      undoStack.shift();
+    }
+    updateUndoButton();
+  }
+
+  function undo() {
+    if (undoStack.length === 0) return;
+    cancelLongPress();
+    pointerDownInfo = null;
+    objects = undoStack.pop();
+    if (selectedId !== null && !objects.some(o => o.id === selectedId)) {
+      selectedId = null;
+    }
+    rasterizeObstacles();
+    updateUndoButton();
+  }
 
   let fps = 0;
   let fpsFrames = 0;
@@ -389,7 +436,6 @@
     }
   }
 
-  // Strictly symmetric ghost-cell padding: NEVER overwrites active domain faces
   function fillGhostCells() {
     for (let i = 1; i <= N + 1; i++) {
       u[IX(i, 0)] = u[IX(i, 1)];
@@ -411,7 +457,6 @@
     }
   }
 
-  // Alternating Red-Black SOR projection: strong pressure coupling pulls flow around back of obstacles
   function project(iters) {
     const omega = 1.85;
     for (let iter = 0; iter < iters; iter++) {
@@ -580,10 +625,6 @@
     }
   }
 
-  // Implicit Red-Black viscous velocity diffusion:
-  // - Transfers momentum laterally so fast jets entrain & pull stagnant wake air
-  // - Applies physical no-slip shear on solid walls, creating boundary layers & Coanda wrap-around
-  // - 100% symmetric in X and Y (zero drift)
   function diffuseVelocity(rate, dt) {
     if (rate <= 0) return;
     const a = dt * rate * 1650;
@@ -600,7 +641,6 @@
       for (let pass = 0; pass < 2; pass++) {
         const color = firstColor ^ pass;
 
-        // Diffuse u on vertical faces i = 1..N+1, j = 1..M
         for (let j = 1; j <= M; j++) {
           const row = j * stride;
           const startI = 1 + ((j + color) & 1);
@@ -617,7 +657,6 @@
           }
         }
 
-        // Diffuse v on horizontal faces i = 1..N, j = 1..M+1
         for (let j = 1; j <= M + 1; j++) {
           const row = j * stride;
           const startI = 1 + ((j + color) & 1);
@@ -639,9 +678,7 @@
     enforceSolidBoundaries();
   }
 
-  // Wake-filling vorticity confinement: rolls separated shear layers into eddies behind obstacles
   function vorticityConfinement(dt) {
-    // Active eddies at low-to-medium viscosity; smoothly calms down at ultra-thick viscosity
     const eps = 3.6 / (1 + params.visc * 45);
     if (eps < 0.2) return;
 
@@ -686,7 +723,6 @@
     }
   }
 
-  // Straight, symmetric, high-momentum directional blower jet
   function injectBlowers() {
     const jetSpeed = params.force * 32.0;
     for (const o of objects) {
@@ -1112,10 +1148,11 @@
   }
 
   function deleteObjectById(id) {
-    const before = objects.length;
+    if (!objects.some(o => o.id === id)) return;
+    pushHistory();
     objects = objects.filter(o => o.id !== id);
     if (selectedId === id) selectedId = null;
-    if (objects.length !== before) rasterizeObstacles();
+    rasterizeObstacles();
   }
 
   function cancelLongPress() {
@@ -1153,7 +1190,9 @@
             action: 'resize',
             obj: sel,
             startAABB: getWorldAABB(sel),
-            startPtr: ptr
+            startPtr: ptr,
+            beforeSnapshot: snapshotObjects(),
+            changed: false
           };
           return;
         }
@@ -1163,6 +1202,7 @@
       if (hit) {
         const now = performance.now();
         if (lastTapId === hit.id && (now - lastTapTime) < DOUBLE_TAP_DELAY) {
+          pushHistory();
           hit.angle = ((hit.angle || 0) + 90) % 360;
           lastTapTime = 0;
           lastTapId = null;
@@ -1180,6 +1220,7 @@
           startX: hit.x,
           startY: hit.y,
           startPtr: ptr,
+          beforeSnapshot: snapshotObjects(),
           moved: false
         };
 
@@ -1197,6 +1238,7 @@
     }
 
     if (currentTool === 'blower') {
+      pushHistory();
       const defaultW = Math.min(0.08, 56 / Math.max(1, W));
       const defaultH = Math.min(0.11, 56 / Math.max(1, H));
       const obj = {
@@ -1245,6 +1287,7 @@
       const newWorldH = Math.max(minH, ptr.y - start.y);
       const angle = ((o.angle || 0) % 360 + 360) % 360;
 
+      const prevW = o.w, prevH = o.h;
       if (angle === 0 || angle === 180) {
         o.w = newWorldW;
         o.h = newWorldH;
@@ -1257,6 +1300,9 @@
         o.h = newWorldW;
         o.x = cx - o.w / 2;
         o.y = cy - o.h / 2;
+      }
+      if (Math.abs(o.w - prevW) > 1e-4 || Math.abs(o.h - prevH) > 1e-4) {
+        pointerDownInfo.changed = true;
       }
       if (o.type === 'wall') rasterizeObstacles();
     } else if (pointerDownInfo.action === 'drawNew') {
@@ -1275,7 +1321,12 @@
     cancelLongPress();
     if (!pointerDownInfo) return;
 
-    if (pointerDownInfo.action === 'drawNew') {
+    if (pointerDownInfo.action === 'move' && pointerDownInfo.moved) {
+      pushHistory(pointerDownInfo.beforeSnapshot);
+    } else if (pointerDownInfo.action === 'resize' && pointerDownInfo.changed) {
+      pushHistory(pointerDownInfo.beforeSnapshot);
+    } else if (pointerDownInfo.action === 'drawNew') {
+      pushHistory();
       const r = pointerDownInfo.tempAABB;
       const minW = Math.max(0.04, 32 / Math.max(1, W));
       const minH = Math.max(0.05, 32 / Math.max(1, H));
@@ -1301,6 +1352,14 @@
 
   mainCanvas.addEventListener('pointerup', finishPointer);
   mainCanvas.addEventListener('pointercancel', finishPointer);
+
+  // 键盘快捷键 Ctrl+Z / Cmd+Z 返回上一步
+  window.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
+      e.preventDefault();
+      undo();
+    }
+  });
 
   /* ===== 工具栏绑定与像素图标绘制 ===== */
   function drawToolIcons() {
@@ -1367,12 +1426,17 @@
     });
   });
 
+  undoBtn.addEventListener('click', undo);
+
   document.getElementById('playPause').addEventListener('click', (e) => {
     paused = !paused;
     e.currentTarget.textContent = paused ? '▶' : '⏸';
   });
 
   document.getElementById('clearBtn').addEventListener('click', () => {
+    if (objects.length > 0) {
+      pushHistory();
+    }
     objects = [];
     selectedId = null;
     u.fill(0); v.fill(0); dens.fill(0);
@@ -1405,6 +1469,8 @@
       { id: nextId++, type: 'wall', shape: 'triangle', x: 0.62, y: 0.24, w: 0.12, h: 0.22, angle: 270 },
       { id: nextId++, type: 'wall', shape: 'rect', x: 0.64, y: 0.62, w: 0.14, h: 0.14, angle: 0 }
     ];
+    undoStack = [];
+    updateUndoButton();
     rasterizeObstacles();
   }
 
