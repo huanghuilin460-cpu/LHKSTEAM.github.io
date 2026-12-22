@@ -199,7 +199,7 @@
     <canvas id="fluidCanvas"></canvas>
     <canvas id="mainCanvas"></canvas>
     <div id="topHint">双击物体旋转方向 · 拖拽右下角缩放 · 长按/右键删除 · Ctrl+Z 返回上一步</div>
-    <div id="hint">拖拽放置墙体和鼓风机，位置完全自由（非网格吸附）。调高粘度可增强流体贴壁缠绕与尾流回卷效果；支持「返回」按钮或 Ctrl+Z 撤销操作。</div>
+    <div id="hint">上下边界为无穿透滑移风洞壁，无障碍时气流笔直推进；放置物体后自动在背风面产生尾流涡旋。支持「返回」或 Ctrl+Z 撤销。</div>
     <div id="errorLog"></div>
   </div>
 </div>
@@ -302,10 +302,11 @@
   };
 
   /* =====================================================================
-     SYMMETRIC STAGGERED MAC GRID FLUID SOLVER
-     - Red-Black SOR pressure projection (100% symmetric, zero downward drift)
-     - Implicit Red-Black viscous diffusion with no-slip wall boundary layer
-     - Wake-enhancing vorticity confinement for realistic rear recirculation
+     SYMMETRIC STAGGERED MAC GRID WIND-TUNNEL SOLVER
+     - Impermeable free-slip top/bottom tunnel walls (v = 0, du/dy = 0)
+     - Open left/right tunnel ends for clean inflow/outflow
+     - Alternating Red-Black + top/bottom sweep SOR (zero directional bias)
+     - Uniform-velocity blower nozzle + interior wake vorticity confinement
      ===================================================================== */
   let N = SIM_N, M = SIM_M;
   let stride = N + 2;
@@ -330,6 +331,10 @@
     curlField = new Float32Array(size);
     s = new Uint8Array(size);
     s.fill(1);
+    for (let i = 0; i <= N + 1; i++) {
+      s[IX(i, 0)] = 0;
+      s[IX(i, M + 1)] = 0;
+    }
   }
   allocateFields();
 
@@ -392,6 +397,11 @@
 
   function rasterizeObstacles() {
     s.fill(1);
+    // Impermeable top & bottom wind-tunnel walls
+    for (let i = 0; i <= N + 1; i++) {
+      s[IX(i, 0)] = 0;
+      s[IX(i, M + 1)] = 0;
+    }
     for (const o of objects) {
       if (o.type !== 'wall') continue;
       const aabb = getWorldAABB(o);
@@ -436,34 +446,53 @@
     }
   }
 
+  // Top/bottom: impermeable free-slip wall (v=0, du/dy=0, ddens/dy=0)
+  // Left/right: open inflow/outflow boundary
   function fillGhostCells() {
     for (let i = 1; i <= N + 1; i++) {
       u[IX(i, 0)] = u[IX(i, 1)];
       u[IX(i, M + 1)] = u[IX(i, M)];
     }
-    for (let i = 0; i <= N + 1; i++) {
-      dens[IX(i, 0)] = 0;
-      dens[IX(i, M + 1)] = 0;
-      v[IX(i, 0)] = v[IX(i, 1)];
+    for (let i = 1; i <= N; i++) {
+      v[IX(i, 0)] = 0;
+      v[IX(i, 1)] = 0;
+      v[IX(i, M + 1)] = 0;
+      dens[IX(i, 0)] = dens[IX(i, 1)];
+      dens[IX(i, M + 1)] = dens[IX(i, M)];
     }
-    for (let j = 1; j <= M + 1; j++) {
+    for (let j = 1; j <= M; j++) {
+      u[IX(0, j)] = u[IX(1, j)];
       v[IX(0, j)] = v[IX(1, j)];
       v[IX(N + 1, j)] = v[IX(N, j)];
-    }
-    for (let j = 0; j <= M + 1; j++) {
-      u[IX(0, j)] = u[IX(1, j)];
       dens[IX(0, j)] = 0;
       dens[IX(N + 1, j)] = 0;
     }
+    // Corner guards
+    u[IX(0, 0)] = u[IX(1, 1)];
+    u[IX(0, M + 1)] = u[IX(1, M)];
+    v[IX(0, 0)] = 0;
+    v[IX(N + 1, 0)] = 0;
+    v[IX(0, M + 1)] = 0;
+    v[IX(N + 1, M + 1)] = 0;
+    dens[IX(0, 0)] = 0;
+    dens[IX(N + 1, 0)] = 0;
+    dens[IX(0, M + 1)] = 0;
+    dens[IX(N + 1, M + 1)] = 0;
   }
 
+  // Alternating Red-Black SOR with alternating top-to-bottom / bottom-to-top sweeps
   function project(iters) {
     const omega = 1.85;
     for (let iter = 0; iter < iters; iter++) {
       const firstColor = iter & 1;
+      const revY = (iter & 2) !== 0;
       for (let pass = 0; pass < 2; pass++) {
         const color = firstColor ^ pass;
-        for (let j = 1; j <= M; j++) {
+        const jStart = revY ? M : 1;
+        const jEnd = revY ? 0 : M + 1;
+        const jStep = revY ? -1 : 1;
+
+        for (let j = jStart; j !== jEnd; j += jStep) {
           const row = j * stride;
           const startI = 1 + ((j + color) & 1);
           for (let i = startI; i <= N; i += 2) {
@@ -541,9 +570,10 @@
     let cx = x0, cy = y0;
     for (let k = 0; k < steps; k++) {
       const nx = clamp(cx - stepX, 0.5, N + 1.5);
-      const ny = clamp(cy - stepY, 0.5, M + 1.5);
+      // Keep backtrace strictly inside top/bottom tunnel walls [1, M+1)
+      const ny = clamp(cy - stepY, 1.001, M + 0.999);
       const ci = clampi(Math.floor(nx), 0, N + 1);
-      const cj = clampi(Math.floor(ny), 0, M + 1);
+      const cj = clampi(Math.floor(ny), 1, M);
       if (s[IX(ci, cj)] === 0) break;
       cx = nx;
       cy = ny;
@@ -568,7 +598,8 @@
       }
     }
 
-    for (let j = 1; j <= M + 1; j++) {
+    // Active interior vertical faces j = 2..M (j = 1 and j = M+1 are impermeable walls: v = 0)
+    for (let j = 2; j <= M; j++) {
       const row = j * stride;
       for (let i = 1; i <= N; i++) {
         const idx = row + i;
@@ -605,9 +636,14 @@
     field0.set(field);
     for (let k = 0; k < iters; k++) {
       const firstColor = k & 1;
+      const revY = (k & 2) !== 0;
       for (let pass = 0; pass < 2; pass++) {
         const color = firstColor ^ pass;
-        for (let j = 1; j <= M; j++) {
+        const jStart = revY ? M : 1;
+        const jEnd = revY ? 0 : M + 1;
+        const jStep = revY ? -1 : 1;
+
+        for (let j = jStart; j !== jEnd; j += jStep) {
           const row = j * stride;
           const startI = 1 + ((j + color) & 1);
           for (let i = startI; i <= N; i += 2) {
@@ -625,11 +661,13 @@
     }
   }
 
+  // Implicit Red-Black viscous diffusion:
+  // - Free-slip on top/bottom tunnel walls (zero drag at tunnel borders)
+  // - No-slip shear on internal obstacles (generates boundary layers & wake wrap-around)
+  // - Alternating Y-sweep direction for exact symmetry
   function diffuseVelocity(rate, dt) {
     if (rate <= 0) return;
     const a = dt * rate * 1650;
-    const inv4 = 1 / (1 + 4 * a);
-    const inv3 = 1 / (1 + 3 * a);
     const iters = 6;
 
     fillGhostCells();
@@ -638,38 +676,47 @@
 
     for (let k = 0; k < iters; k++) {
       const firstColor = k & 1;
+      const revY = (k & 2) !== 0;
       for (let pass = 0; pass < 2; pass++) {
         const color = firstColor ^ pass;
+        const jStart = revY ? M : 1;
+        const jEnd = revY ? 0 : M + 1;
+        const jStep = revY ? -1 : 1;
 
-        for (let j = 1; j <= M; j++) {
+        // Diffuse u on vertical faces i = 1..N+1, j = 1..M
+        for (let j = jStart; j !== jEnd; j += jStep) {
           const row = j * stride;
           const startI = 1 + ((j + color) & 1);
+          const hasUp = j > 1;
+          const hasDn = j < M;
+
           for (let i = startI; i <= N + 1; i += 2) {
             const idx = row + i;
             if (s[idx] === 0 || s[idx - 1] === 0) { u[idx] = 0; continue; }
-            if (i === 1) {
-              u[idx] = (u0[idx] + a * (u[idx + 1] + u[idx - stride] + u[idx + stride])) * inv3;
-            } else if (i === N + 1) {
-              u[idx] = (u0[idx] + a * (u[idx - 1] + u[idx - stride] + u[idx + stride])) * inv3;
-            } else {
-              u[idx] = (u0[idx] + a * (u[idx - 1] + u[idx + 1] + u[idx - stride] + u[idx + stride])) * inv4;
-            }
+            let sum = 0;
+            let cnt = 0;
+            if (i > 1)     { sum += u[idx - 1]; cnt++; }
+            if (i < N + 1) { sum += u[idx + 1]; cnt++; }
+            if (hasUp)     { sum += u[idx - stride]; cnt++; }
+            if (hasDn)     { sum += u[idx + stride]; cnt++; }
+            u[idx] = (u0[idx] + a * sum) / (1 + cnt * a);
           }
         }
 
-        for (let j = 1; j <= M + 1; j++) {
+        // Diffuse v on interior horizontal faces i = 1..N, j = 2..M
+        const vjStart = revY ? M : 2;
+        const vjEnd = revY ? 1 : M + 1;
+        for (let j = vjStart; j !== vjEnd; j += jStep) {
           const row = j * stride;
           const startI = 1 + ((j + color) & 1);
           for (let i = startI; i <= N; i += 2) {
             const idx = row + i;
             if (s[idx] === 0 || s[idx - stride] === 0) { v[idx] = 0; continue; }
-            if (j === 1) {
-              v[idx] = (v0[idx] + a * (v[idx - 1] + v[idx + 1] + v[idx + stride])) * inv3;
-            } else if (j === M + 1) {
-              v[idx] = (v0[idx] + a * (v[idx - 1] + v[idx + 1] + v[idx - stride])) * inv3;
-            } else {
-              v[idx] = (v0[idx] + a * (v[idx - 1] + v[idx + 1] + v[idx - stride] + v[idx + stride])) * inv4;
-            }
+            let sum = v[idx - stride] + v[idx + stride];
+            let cnt = 2;
+            if (i > 1) { sum += v[idx - 1]; cnt++; }
+            if (i < N) { sum += v[idx + 1]; cnt++; }
+            v[idx] = (v0[idx] + a * sum) / (1 + cnt * a);
           }
         }
       }
@@ -678,8 +725,10 @@
     enforceSolidBoundaries();
   }
 
+  // Wake vorticity confinement: active throughout tunnel interior & behind obstacles,
+  // disabled only in the outer 3-cell border margin so tunnel edges never curl spuriously
   function vorticityConfinement(dt) {
-    const eps = 3.6 / (1 + params.visc * 45);
+    const eps = 3.2 / (1 + params.visc * 42);
     if (eps < 0.2) return;
 
     for (let j = 1; j <= M; j++) {
@@ -695,10 +744,12 @@
       }
     }
 
-    const maxKick = 24.0;
-    for (let j = 2; j < M; j++) {
+    const marginY = 3;
+    const marginX = 2;
+    const maxKick = 20.0;
+    for (let j = 1 + marginY; j <= M - marginY; j++) {
       const row = j * stride;
-      for (let i = 2; i < N; i++) {
+      for (let i = 1 + marginX; i <= N - marginX; i++) {
         const idx = row + i;
         if (s[idx] === 0) continue;
         let nx = (Math.abs(curlField[idx + 1]) - Math.abs(curlField[idx - 1])) * 0.5;
@@ -723,6 +774,7 @@
     }
   }
 
+  // Uniform-velocity blower nozzle (laminar wind-tunnel inlet; straight flow when unobstructed)
   function injectBlowers() {
     const jetSpeed = params.force * 32.0;
     for (const o of objects) {
@@ -746,18 +798,20 @@
         const ix0 = dirX === 1 ? Math.max(1, Math.floor((x0 + x1) * 0.5)) : Math.max(1, x0 - 1);
         const ix1 = dirX === 1 ? Math.min(N, x1 + 1) : Math.min(N, Math.ceil((x0 + x1) * 0.5));
         const spanLen = Math.max(1, y1 - y0);
+        const target = dirX * jetSpeed;
 
+        // Zero transverse velocity inside nozzle for straight laminar emission
         for (let j = y0; j <= y1 + 1; j++) {
           for (let i = ix0; i <= ix1; i++) {
             v[IX(i, j)] = 0;
           }
         }
 
+        // Uniform horizontal velocity across full nozzle height
         for (let j = y0; j <= y1; j++) {
           const pos = (j - y0) / spanLen;
-          const profile = 0.85 + 0.20 * Math.sin(pos * Math.PI);
-          const target = dirX * jetSpeed * profile;
-          const stripe = 0.84 + 0.16 * Math.pow(Math.sin(pos * Math.PI * 5), 2);
+          // Gentle density-only smoke rake bands so obstacle deflection & wake vortices stand out
+          const stripe = 0.88 + 0.12 * Math.pow(Math.sin(pos * Math.PI * 5), 2);
 
           for (let i = ix0; i <= ix1 + 1; i++) {
             if (i <= N + 1 && s[IX(i, j)] !== 0 && s[IX(i - 1, j)] !== 0) {
@@ -773,18 +827,19 @@
         const iy0 = dirY === 1 ? Math.max(1, Math.floor((y0 + y1) * 0.5)) : Math.max(1, y0 - 1);
         const iy1 = dirY === 1 ? Math.min(M, y1 + 1) : Math.min(M, Math.ceil((y0 + y1) * 0.5));
         const spanLen = Math.max(1, x1 - x0);
+        const target = dirY * jetSpeed;
 
+        // Zero transverse velocity inside nozzle
         for (let j = iy0; j <= iy1; j++) {
           for (let i = x0; i <= x1 + 1; i++) {
             u[IX(i, j)] = 0;
           }
         }
 
+        // Uniform vertical velocity across full nozzle width
         for (let i = x0; i <= x1; i++) {
           const pos = (i - x0) / spanLen;
-          const profile = 0.85 + 0.20 * Math.sin(pos * Math.PI);
-          const target = dirY * jetSpeed * profile;
-          const stripe = 0.84 + 0.16 * Math.pow(Math.sin(pos * Math.PI * 5), 2);
+          const stripe = 0.88 + 0.12 * Math.pow(Math.sin(pos * Math.PI * 5), 2);
 
           for (let j = iy0; j <= iy1 + 1; j++) {
             if (j <= M + 1 && s[IX(i, j)] !== 0 && s[IX(i, j - 1)] !== 0) {
@@ -1100,6 +1155,12 @@
     mctx.strokeRect(r.x + r.w - 8, r.y + r.h - 8, 16, 16);
   }
 
+  function drawTunnelBorders() {
+    mctx.fillStyle = '#454d66';
+    mctx.fillRect(0, 0, W, 3);
+    mctx.fillRect(0, H - 3, W, 3);
+  }
+
   function render() {
     drawGridBackground();
     renderFluidDensity();
@@ -1110,6 +1171,7 @@
       if (o.type === 'blower') drawBlowerSprite(o);
     }
     if (showStreamlines) renderParticles();
+    drawTunnelBorders();
 
     if (pointerDownInfo && pointerDownInfo.action === 'drawNew') {
       mctx.strokeStyle = '#f2a65a';
@@ -1353,7 +1415,6 @@
   mainCanvas.addEventListener('pointerup', finishPointer);
   mainCanvas.addEventListener('pointercancel', finishPointer);
 
-  // 键盘快捷键 Ctrl+Z / Cmd+Z 返回上一步
   window.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
       e.preventDefault();
